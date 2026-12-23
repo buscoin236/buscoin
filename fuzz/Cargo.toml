@@ -1,0 +1,41 @@
+[package]
+name = "buscoin-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+buscoin-core = { path = "../crates/buscoin-core" }
+buscoin-node = { path = "../crates/buscoin-node" }
+
+[[bin]]
+name = "fuzz_noise_frame"
+path = "fuzz_targets/fuzz_noise_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_net_message"
+path = "fuzz_targets/fuzz_net_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tx_verify"
+path = "fuzz_targets/fuzz_tx_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_block_validate"
+path = "fuzz_targets/fuzz_block_validate.rs"
+test = false
+doc = false
+bench = false

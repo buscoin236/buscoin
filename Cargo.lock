@@ -666,6 +666,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "bincode",
+ "blake3",
  "buscoin-cli",
  "buscoin-core",
  "buscoin-storage",

@@ -1,11 +1,19 @@
 use crate::mempool::{Mempool, MempoolError};
 use crate::miner::mine_parallel;
-use crate::p2p::noise::{accept_noise, connect_noise, generate_static_keypair, NoiseTransport};
-use crate::p2p::peer::{
-    perform_hello_handshake, spawn_peer_io, HandshakeError, LocalHello, PeerHello, PeerId,
-    BAN_THRESHOLD, HANDSHAKE_TIMEOUT, PENALTY_INVALID_BLOCK, PENALTY_INVALID_TX, PENALTY_MALFORMED,
+use crate::p2p::config::{
+    should_enforce_subnet, subnet_of, BanList, P2pConfig, SubnetPrefix, TokenBucket,
 };
-use crate::p2p::protocol::NetMessage;
+use crate::p2p::noise::{
+    accept_noise, connect_noise, derive_node_id, generate_static_keypair, load_or_create_node_key,
+    NoiseTransport,
+};
+use crate::p2p::peer::{
+    perform_hello_handshake, spawn_peer_io, HandshakeError, LocalHello, PeerDirection, PeerHello,
+    PeerId, BAN_THRESHOLD, PENALTY_INVALID_BLOCK, PENALTY_INVALID_TX, PENALTY_MALFORMED,
+    PENALTY_RATE_LIMIT,
+};
+use crate::p2p::peer_book::{is_valid_peer_addr, PeerBook};
+use crate::p2p::protocol::{NetMessage, MAX_PEERS_PER_MSG};
 use buscoin_core::consensus::{validate_block_structure, ConsensusError};
 use buscoin_core::params::{CHAIN_ID, MAX_TXS_PER_BLOCK, PROTOCOL_VERSION};
 use buscoin_core::pow::meets_target;
@@ -14,10 +22,10 @@ use buscoin_storage::{ChainStore, StorageError, SubmitOutcome};
 use rand::RngCore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -25,21 +33,41 @@ const SEEN_CAP: usize = 10_000;
 const ORPHAN_CAP: usize = 64;
 const MAX_HEADERS_PER_MSG: usize = 2_000;
 const GET_BLOCKS_CHUNK: usize = 64;
-const BAN_DURATION: Duration = Duration::from_secs(300);
 const MAX_OUTBOUND_QUEUE: usize = 256;
 const ACTOR_QUEUE_CAP: usize = 1_024;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
-    pub db_path: std::path::PathBuf,
+    pub db_path: PathBuf,
+    pub node_key_path: Option<PathBuf>,
+    pub peer_book_path: Option<PathBuf>,
     pub listen_addr: SocketAddr,
+    pub seeds: Vec<SocketAddr>,
+    pub p2p: P2pConfig,
     pub mine: bool,
     pub miner_pubkey: Address,
     pub miner_threads: usize,
 }
 
+impl NodeConfig {
+    pub fn for_test(db_path: PathBuf, listen_addr: SocketAddr, miner_pubkey: Address) -> Self {
+        Self {
+            db_path,
+            node_key_path: None,
+            peer_book_path: None,
+            listen_addr,
+            seeds: Vec::new(),
+            p2p: P2pConfig::default(),
+            mine: false,
+            miner_pubkey,
+            miner_threads: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeStatus {
+    pub node_id: Hash,
     pub genesis_hash: Hash,
     pub tip_hash: Hash,
     pub height: u64,
@@ -49,6 +77,8 @@ pub struct NodeStatus {
     pub emitted_supply: u64,
     pub mempool_len: usize,
     pub peer_count: usize,
+    pub inbound_peers: usize,
+    pub outbound_peers: usize,
     pub orphan_count: usize,
     pub total_supply: u64,
 }
@@ -118,8 +148,12 @@ pub enum ActorMsg {
         addr: SocketAddr,
         reply: oneshot::Sender<usize>,
     },
+    AutoDialFailed {
+        addr: SocketAddr,
+    },
     PeerConnected {
         remote_addr: SocketAddr,
+        direction: PeerDirection,
         hello: PeerHello,
         remote_static: [u8; 32],
         transport: NoiseTransport,
@@ -135,6 +169,7 @@ pub enum ActorMsg {
     PeerMessage {
         peer_id: PeerId,
         msg: NetMessage,
+        frame_len: usize,
     },
     SubmitTx {
         tx: Transaction,
@@ -169,6 +204,9 @@ pub enum ActorMsg {
     GetTipHeader {
         reply: oneshot::Sender<Result<BlockHeader, NodeError>>,
     },
+    GetPeerBookAddrs {
+        reply: oneshot::Sender<Vec<SocketAddr>>,
+    },
     IsBanned {
         ip: IpAddr,
         reply: oneshot::Sender<bool>,
@@ -181,12 +219,26 @@ pub struct NodeHandle {
     tx: mpsc::Sender<ActorMsg>,
     pub listen_addr: SocketAddr,
     pub node_nonce: u64,
+    pub node_id: Hash,
 }
 
 impl NodeHandle {
     pub async fn spawn(config: NodeConfig) -> Result<Self, NodeError> {
         let store = ChainStore::open(&config.db_path)?;
         store.ensure_default_genesis()?;
+
+        let noise_kp = match &config.node_key_path {
+            Some(path) => load_or_create_node_key(path)
+                .map_err(|e| NodeError::Network(format!("node key load/create failed: {e}")))?,
+            None => generate_static_keypair()
+                .map_err(|e| NodeError::Network(format!("noise keygen failed: {e}")))?,
+        };
+        let local_static_pubkey: [u8; 32] = noise_kp
+            .public
+            .as_slice()
+            .try_into()
+            .map_err(|_| NodeError::Network("noise static pubkey must be 32 bytes".into()))?;
+        let node_id = derive_node_id(&local_static_pubkey);
 
         let listener = TcpListener::bind(config.listen_addr)
             .await
@@ -196,39 +248,53 @@ impl NodeHandle {
             .map_err(|e| NodeError::Network(e.to_string()))?;
 
         let node_nonce = rand::rngs::OsRng.next_u64();
-        let noise_kp = generate_static_keypair()
-            .map_err(|e| NodeError::Network(format!("noise keygen failed: {e}")))?;
         let (tx, rx) = mpsc::channel(ACTOR_QUEUE_CAP);
+        let (accept_stop_tx, mut accept_stop_rx) = watch::channel(false);
+
+        let identity = NodeIdentity {
+            node_nonce,
+            node_id,
+            noise_private: noise_kp.private,
+            local_static_pubkey,
+        };
 
         let mut actor = ChainActor::new(
             store,
             &config,
             listen_addr,
-            node_nonce,
-            noise_kp.private,
+            identity,
             tx.clone(),
+            accept_stop_tx,
         );
 
-        // Spawn TCP listener forwarding inbound sockets to the single actor.
         let accept_tx = tx.clone();
         tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, remote_addr)) => {
-                        if accept_tx
-                            .send(ActorMsg::AcceptInbound {
-                                stream,
-                                remote_addr,
-                            })
-                            .await
-                            .is_err()
-                        {
+                tokio::select! {
+                    _ = accept_stop_rx.changed() => {
+                        if *accept_stop_rx.borrow() {
                             break;
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "TCP accept error");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, remote_addr)) => {
+                                if accept_tx
+                                    .send(ActorMsg::AcceptInbound {
+                                        stream,
+                                        remote_addr,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "TCP accept error");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -242,6 +308,7 @@ impl NodeHandle {
             tx,
             listen_addr,
             node_nonce,
+            node_id,
         })
     }
 
@@ -350,6 +417,15 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    pub async fn peer_book_addrs(&self) -> Result<Vec<SocketAddr>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetPeerBookAddrs { reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
+    }
+
     pub async fn is_banned(&self, ip: IpAddr) -> Result<bool, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -384,10 +460,7 @@ impl<T: Eq + std::hash::Hash + Copy> BoundedSet<T> {
     }
 
     fn insert(&mut self, val: T) -> bool {
-        if self.set.contains(&val) {
-            return false;
-        }
-        if self.cap == 0 {
+        if self.set.contains(&val) || self.cap == 0 {
             return false;
         }
         if self.order.len() >= self.cap {
@@ -468,11 +541,13 @@ impl OrphanPool {
 struct PeerEntry {
     remote_addr: SocketAddr,
     listen_addr: SocketAddr,
-    #[allow(dead_code)]
+    direction: PeerDirection,
     remote_static: [u8; 32],
     out_tx: mpsc::Sender<NetMessage>,
     disconnect_tx: watch::Sender<bool>,
     score: u32,
+    msg_bucket: TokenBucket,
+    byte_bucket: TokenBucket,
     #[allow(dead_code)]
     tip_height: u64,
     #[allow(dead_code)]
@@ -483,13 +558,20 @@ struct ChainActor {
     store: ChainStore,
     mempool: Mempool,
     peers: HashMap<PeerId, PeerEntry>,
-    banned_ips: HashMap<IpAddr, Instant>,
+    ban_list: BanList,
+    inbound_rate_limiters: HashMap<IpAddr, TokenBucket>,
+    peer_book: PeerBook,
+    dialing_addrs: HashSet<SocketAddr>,
+    discovery_cursor: usize,
+    p2p: P2pConfig,
     seen_blocks: BoundedSet<Hash>,
     seen_txs: BoundedSet<Hash>,
     orphans: OrphanPool,
     listen_addr: SocketAddr,
     node_nonce: u64,
+    node_id: Hash,
     noise_private: Vec<u8>,
+    local_static_pubkey: [u8; 32],
     mine_enabled: bool,
     miner_pubkey: Address,
     miner_threads: usize,
@@ -497,6 +579,14 @@ struct ChainActor {
     mining_in_flight: bool,
     next_peer_id: PeerId,
     self_tx: mpsc::Sender<ActorMsg>,
+    accept_stop_tx: watch::Sender<bool>,
+}
+
+struct NodeIdentity {
+    node_nonce: u64,
+    node_id: Hash,
+    noise_private: Vec<u8>,
+    local_static_pubkey: [u8; 32],
 }
 
 impl ChainActor {
@@ -504,21 +594,42 @@ impl ChainActor {
         store: ChainStore,
         config: &NodeConfig,
         listen_addr: SocketAddr,
-        node_nonce: u64,
-        noise_private: Vec<u8>,
+        identity: NodeIdentity,
         self_tx: mpsc::Sender<ActorMsg>,
+        accept_stop_tx: watch::Sender<bool>,
     ) -> Self {
+        let p2p = config.p2p.clone();
+        let ban_list = BanList::new(p2p.max_bans, p2p.ban_duration);
+        let mut peer_book = PeerBook::load_or_new(
+            config.peer_book_path.clone(),
+            p2p.max_peer_book,
+            p2p.reconnect_base_delay,
+            p2p.reconnect_max_delay,
+        );
+        for &seed in &config.seeds {
+            if seed != listen_addr {
+                peer_book.add_seed(seed);
+            }
+        }
+
         Self {
             store,
             mempool: Mempool::new(),
             peers: HashMap::new(),
-            banned_ips: HashMap::new(),
+            ban_list,
+            inbound_rate_limiters: HashMap::new(),
+            peer_book,
+            dialing_addrs: HashSet::new(),
+            discovery_cursor: 0,
+            p2p,
             seen_blocks: BoundedSet::new(SEEN_CAP),
             seen_txs: BoundedSet::new(SEEN_CAP),
             orphans: OrphanPool::new(ORPHAN_CAP),
             listen_addr,
-            node_nonce,
-            noise_private,
+            node_nonce: identity.node_nonce,
+            node_id: identity.node_id,
+            noise_private: identity.noise_private,
+            local_static_pubkey: identity.local_static_pubkey,
             mine_enabled: config.mine,
             miner_pubkey: config.miner_pubkey,
             miner_threads: config.miner_threads.max(1),
@@ -526,6 +637,7 @@ impl ChainActor {
             mining_in_flight: false,
             next_peer_id: 1,
             self_tx,
+            accept_stop_tx,
         }
     }
 
@@ -534,120 +646,317 @@ impl ChainActor {
             self.maybe_start_mining();
         }
 
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                ActorMsg::AcceptInbound {
-                    stream,
-                    remote_addr,
-                } => self.handle_accept_inbound(stream, remote_addr),
-                ActorMsg::ConnectPeer { addr, reply } => self.handle_connect_peer(addr, reply),
-                ActorMsg::DisconnectPeer { addr, reply } => {
-                    let count = self.disconnect_matching_peers(addr);
-                    let _ = reply.send(count);
+        let mut discovery_tick = tokio::time::interval(self.p2p.peer_discovery_interval);
+        discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        discovery_tick.tick().await; // skip immediate tick at t=0
+
+        let mut dial_tick = tokio::time::interval(self.p2p.dial_interval);
+        dial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if self.peer_book.dial_candidates(&HashSet::new()).is_empty() {
+            dial_tick.tick().await;
+        }
+
+        loop {
+            tokio::select! {
+                _ = discovery_tick.tick() => {
+                    self.run_peer_discovery_tick();
                 }
-                ActorMsg::PeerConnected {
-                    remote_addr,
-                    hello,
-                    remote_static,
-                    transport,
-                    reply,
-                } => {
-                    let res =
-                        self.handle_peer_connected(remote_addr, hello, remote_static, transport);
-                    if let Some(r) = reply {
-                        let _ = r.send(res);
+                _ = dial_tick.tick() => {
+                    self.run_outbound_dial_tick();
+                }
+                maybe_msg = rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    if self.handle_actor_msg(msg) {
+                        break;
                     }
-                }
-                ActorMsg::PeerDisconnected { peer_id } => {
-                    if self.peers.remove(&peer_id).is_some() {
-                        tracing::debug!(peer_id, "peer disconnected");
-                    }
-                }
-                ActorMsg::PeerDecodeError { peer_id, reason } => {
-                    tracing::warn!(peer_id, %reason, "malformed P2P message");
-                    self.penalize_peer(peer_id, PENALTY_MALFORMED);
-                }
-                ActorMsg::PeerMessage { peer_id, msg } => {
-                    self.handle_peer_message(peer_id, msg);
-                }
-                ActorMsg::SubmitTx { tx, reply } => {
-                    let res = self.process_tx(tx, None);
-                    let _ = reply.send(res);
-                }
-                ActorMsg::MineOneBlock {
-                    miner_pubkey,
-                    reply,
-                } => {
-                    self.handle_mine_one_block(miner_pubkey, reply);
-                }
-                ActorMsg::BlockMined { block } => {
-                    self.mining_in_flight = false;
-                    if let Some(blk) = block {
-                        let _ = self.process_block(blk, None);
-                    }
-                    if self.mine_enabled {
-                        self.maybe_start_mining();
-                    }
-                }
-                ActorMsg::GetStatus { reply } => {
-                    let _ = reply.send(self.build_status());
-                }
-                ActorMsg::GetAccount { addr, reply } => {
-                    let _ = reply.send(self.store.get_account(&addr).map_err(NodeError::from));
-                }
-                ActorMsg::GetAccountInfo { addr, reply } => {
-                    let res = self.store.get_account(&addr).map(|acct| {
-                        let (next_pending_nonce, pending_outgoing_total) =
-                            self.mempool.pending_summary(&addr, acct.nonce);
-                        AccountInfo {
-                            address: addr,
-                            confirmed_balance: acct.balance,
-                            confirmed_nonce: acct.nonce,
-                            next_pending_nonce,
-                            pending_outgoing_total,
-                        }
-                    });
-                    let _ = reply.send(res.map_err(NodeError::from));
-                }
-                ActorMsg::GetBlock { hash, reply } => {
-                    let _ = reply.send(self.store.get_block(&hash).map_err(NodeError::from));
-                }
-                ActorMsg::GetBlockByHeight { height, reply } => {
-                    let res = self
-                        .store
-                        .canonical_hash_at(height)
-                        .and_then(|opt| match opt {
-                            Some(h) => self.store.get_block(&h),
-                            None => Ok(None),
-                        });
-                    let _ = reply.send(res.map_err(NodeError::from));
-                }
-                ActorMsg::GetTipHeader { reply } => {
-                    let _ = reply.send(self.store.tip_header().map_err(NodeError::from));
-                }
-                ActorMsg::IsBanned { ip, reply } => {
-                    let _ = reply.send(self.is_ip_banned(ip));
-                }
-                ActorMsg::Shutdown => {
-                    self.miner_cancel.store(true, Ordering::Relaxed);
-                    for entry in self.peers.values() {
-                        let _ = entry.disconnect_tx.send(true);
-                    }
-                    self.peers.clear();
-                    break;
                 }
             }
         }
     }
 
-    fn is_ip_banned(&mut self, ip: IpAddr) -> bool {
-        if let Some(&until) = self.banned_ips.get(&ip) {
-            if Instant::now() < until {
+    fn handle_actor_msg(&mut self, msg: ActorMsg) -> bool {
+        match msg {
+            ActorMsg::AcceptInbound {
+                stream,
+                remote_addr,
+            } => self.handle_accept_inbound(stream, remote_addr),
+            ActorMsg::ConnectPeer { addr, reply } => self.handle_connect_peer(addr, reply),
+            ActorMsg::DisconnectPeer { addr, reply } => {
+                let count = self.disconnect_matching_peers(addr);
+                let _ = reply.send(count);
+            }
+            ActorMsg::AutoDialFailed { addr } => {
+                self.dialing_addrs.remove(&addr);
+                self.peer_book.mark_attempt_failed(addr);
+                self.peer_book.save_atomic();
+            }
+            ActorMsg::PeerConnected {
+                remote_addr,
+                direction,
+                hello,
+                remote_static,
+                transport,
+                reply,
+            } => {
+                if direction == PeerDirection::Outbound {
+                    self.dialing_addrs.remove(&remote_addr);
+                }
+                let res = self.handle_peer_connected(
+                    remote_addr,
+                    direction,
+                    hello,
+                    remote_static,
+                    transport,
+                );
+                if res.is_err() && direction == PeerDirection::Outbound {
+                    self.peer_book.mark_attempt_failed(remote_addr);
+                    self.peer_book.save_atomic();
+                }
+                if let Some(r) = reply {
+                    let _ = r.send(res);
+                }
+            }
+            ActorMsg::PeerDisconnected { peer_id } => {
+                if let Some(entry) = self.peers.remove(&peer_id) {
+                    tracing::debug!(peer_id, addr = %entry.remote_addr, "peer disconnected");
+                    if entry.direction == PeerDirection::Outbound
+                        && self.peer_book.contains(&entry.remote_addr)
+                    {
+                        self.peer_book.mark_attempt_failed(entry.remote_addr);
+                        self.peer_book.save_atomic();
+                    }
+                }
+            }
+            ActorMsg::PeerDecodeError { peer_id, reason } => {
+                tracing::warn!(peer_id, %reason, "malformed P2P message");
+                self.penalize_peer(peer_id, PENALTY_MALFORMED);
+            }
+            ActorMsg::PeerMessage {
+                peer_id,
+                msg,
+                frame_len,
+            } => {
+                self.handle_peer_message(peer_id, msg, frame_len);
+            }
+            ActorMsg::SubmitTx { tx, reply } => {
+                let res = self.process_tx(tx, None);
+                let _ = reply.send(res);
+            }
+            ActorMsg::MineOneBlock {
+                miner_pubkey,
+                reply,
+            } => {
+                self.handle_mine_one_block(miner_pubkey, reply);
+            }
+            ActorMsg::BlockMined { block } => {
+                self.mining_in_flight = false;
+                if let Some(blk) = block {
+                    let _ = self.process_block(blk, None);
+                }
+                if self.mine_enabled {
+                    self.maybe_start_mining();
+                }
+            }
+            ActorMsg::GetStatus { reply } => {
+                let _ = reply.send(self.build_status());
+            }
+            ActorMsg::GetAccount { addr, reply } => {
+                let _ = reply.send(self.store.get_account(&addr).map_err(NodeError::from));
+            }
+            ActorMsg::GetAccountInfo { addr, reply } => {
+                let res = self.store.get_account(&addr).map(|acct| {
+                    let (next_pending_nonce, pending_outgoing_total) =
+                        self.mempool.pending_summary(&addr, acct.nonce);
+                    AccountInfo {
+                        address: addr,
+                        confirmed_balance: acct.balance,
+                        confirmed_nonce: acct.nonce,
+                        next_pending_nonce,
+                        pending_outgoing_total,
+                    }
+                });
+                let _ = reply.send(res.map_err(NodeError::from));
+            }
+            ActorMsg::GetBlock { hash, reply } => {
+                let _ = reply.send(self.store.get_block(&hash).map_err(NodeError::from));
+            }
+            ActorMsg::GetBlockByHeight { height, reply } => {
+                let res = self
+                    .store
+                    .canonical_hash_at(height)
+                    .and_then(|opt| match opt {
+                        Some(h) => self.store.get_block(&h),
+                        None => Ok(None),
+                    });
+                let _ = reply.send(res.map_err(NodeError::from));
+            }
+            ActorMsg::GetTipHeader { reply } => {
+                let _ = reply.send(self.store.tip_header().map_err(NodeError::from));
+            }
+            ActorMsg::GetPeerBookAddrs { reply } => {
+                let _ = reply.send(self.peer_book.gossip_addrs(MAX_PEERS_PER_MSG));
+            }
+            ActorMsg::IsBanned { ip, reply } => {
+                let _ = reply.send(self.ban_list.is_banned(ip));
+            }
+            ActorMsg::Shutdown => {
+                self.miner_cancel.store(true, Ordering::Relaxed);
+                let _ = self.accept_stop_tx.send(true);
+                self.peer_book.save_atomic();
+                for entry in self.peers.values() {
+                    let _ = entry.disconnect_tx.send(true);
+                }
+                self.peers.clear();
                 return true;
             }
-            self.banned_ips.remove(&ip);
         }
         false
+    }
+
+    fn count_direction(&self, dir: PeerDirection) -> usize {
+        self.peers.values().filter(|p| p.direction == dir).count()
+    }
+
+    fn count_subnet(&self, dir: PeerDirection, subnet: SubnetPrefix) -> usize {
+        self.peers
+            .values()
+            .filter(|p| p.direction == dir && subnet_of(p.remote_addr.ip()) == subnet)
+            .count()
+    }
+
+    fn check_inbound_rate_limit(&mut self, ip: IpAddr) -> bool {
+        if self.inbound_rate_limiters.len() >= self.p2p.max_bans
+            && !self.inbound_rate_limiters.contains_key(&ip)
+        {
+            self.inbound_rate_limiters.clear();
+        }
+        let burst = self.p2p.inbound_rate_burst;
+        let rate = self.p2p.inbound_rate_per_sec;
+        self.inbound_rate_limiters
+            .entry(ip)
+            .or_insert_with(|| TokenBucket::new(burst, rate))
+            .try_consume(1)
+    }
+
+    fn check_peer_slot_and_subnet(&self, ip: IpAddr, dir: PeerDirection) -> Result<(), String> {
+        match dir {
+            PeerDirection::Inbound => {
+                if self.count_direction(PeerDirection::Inbound) >= self.p2p.max_inbound_peers {
+                    return Err("inbound peer capacity reached".into());
+                }
+                if should_enforce_subnet(ip, &self.p2p) {
+                    let sub = subnet_of(ip);
+                    if self.count_subnet(PeerDirection::Inbound, sub)
+                        >= self.p2p.max_inbound_per_subnet
+                    {
+                        return Err("inbound subnet peer limit reached".into());
+                    }
+                }
+            }
+            PeerDirection::Outbound => {
+                if self.count_direction(PeerDirection::Outbound) >= self.p2p.max_outbound_peers {
+                    return Err("outbound peer capacity reached".into());
+                }
+                if should_enforce_subnet(ip, &self.p2p) {
+                    let sub = subnet_of(ip);
+                    if self.count_subnet(PeerDirection::Outbound, sub)
+                        >= self.p2p.max_outbound_per_subnet
+                    {
+                        return Err("outbound subnet peer limit reached".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_peer_discovery_tick(&mut self) {
+        if self.count_direction(PeerDirection::Outbound) >= self.p2p.max_outbound_peers {
+            return;
+        }
+        let mut peer_ids: Vec<PeerId> = self.peers.keys().copied().collect();
+        if peer_ids.is_empty() {
+            return;
+        }
+        peer_ids.sort_unstable();
+        let idx = self.discovery_cursor % peer_ids.len();
+        self.discovery_cursor = self.discovery_cursor.wrapping_add(1);
+        self.send_to(peer_ids[idx], NetMessage::GetPeers);
+    }
+
+    fn run_outbound_dial_tick(&mut self) {
+        let outbound_now = self.count_direction(PeerDirection::Outbound);
+        if outbound_now + self.dialing_addrs.len() >= self.p2p.max_outbound_peers {
+            return;
+        }
+
+        let mut connected_addrs: HashSet<SocketAddr> = HashSet::new();
+        for entry in self.peers.values() {
+            connected_addrs.insert(entry.remote_addr);
+            connected_addrs.insert(entry.listen_addr);
+        }
+
+        let candidates = self.peer_book.dial_candidates(&connected_addrs);
+        for addr in candidates {
+            if self.count_direction(PeerDirection::Outbound) + self.dialing_addrs.len()
+                >= self.p2p.max_outbound_peers
+            {
+                break;
+            }
+            if addr == self.listen_addr || self.dialing_addrs.contains(&addr) {
+                continue;
+            }
+            if self.ban_list.is_banned(addr.ip()) {
+                continue;
+            }
+            if self
+                .check_peer_slot_and_subnet(addr.ip(), PeerDirection::Outbound)
+                .is_err()
+            {
+                continue;
+            }
+
+            let Ok(local) = self.local_hello() else {
+                break;
+            };
+            self.dialing_addrs.insert(addr);
+            let tx = self.self_tx.clone();
+            let noise_priv = self.noise_private.clone();
+            let timeout = self.p2p.handshake_timeout;
+            tokio::spawn(async move {
+                let res = tokio::time::timeout(timeout, async {
+                    let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+                    let (mut transport, remote_static) = connect_noise(stream, &noise_priv)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let hello = perform_hello_handshake(&mut transport, &local)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((transport, remote_static, hello))
+                })
+                .await;
+
+                match res {
+                    Ok(Ok((transport, remote_static, hello))) => {
+                        let _ = tx
+                            .send(ActorMsg::PeerConnected {
+                                remote_addr: addr,
+                                direction: PeerDirection::Outbound,
+                                hello,
+                                remote_static,
+                                transport,
+                                reply: None,
+                            })
+                            .await;
+                    }
+                    _ => {
+                        let _ = tx.send(ActorMsg::AutoDialFailed { addr }).await;
+                    }
+                }
+            });
+        }
     }
 
     fn local_hello(&self) -> Result<LocalHello, StorageError> {
@@ -665,8 +974,17 @@ impl ChainActor {
     }
 
     fn handle_accept_inbound(&mut self, stream: TcpStream, remote_addr: SocketAddr) {
-        if self.is_ip_banned(remote_addr.ip()) {
+        let ip = remote_addr.ip();
+        if self.ban_list.is_banned(ip) {
             tracing::debug!(%remote_addr, "rejected inbound connection from banned IP");
+            return;
+        }
+        if !self.check_inbound_rate_limit(ip) {
+            tracing::debug!(%remote_addr, "rate-limited inbound connection");
+            return;
+        }
+        if let Err(reason) = self.check_peer_slot_and_subnet(ip, PeerDirection::Inbound) {
+            tracing::debug!(%remote_addr, %reason, "rejected inbound connection");
             return;
         }
         let Ok(local) = self.local_hello() else {
@@ -674,8 +992,9 @@ impl ChainActor {
         };
         let tx = self.self_tx.clone();
         let noise_priv = self.noise_private.clone();
+        let timeout = self.p2p.handshake_timeout;
         tokio::spawn(async move {
-            let res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let res = tokio::time::timeout(timeout, async {
                 let (mut transport, remote_static) = accept_noise(stream, &noise_priv)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -691,6 +1010,7 @@ impl ChainActor {
                     let _ = tx
                         .send(ActorMsg::PeerConnected {
                             remote_addr,
+                            direction: PeerDirection::Inbound,
                             hello,
                             remote_static,
                             transport,
@@ -702,7 +1022,7 @@ impl ChainActor {
                     tracing::debug!(%remote_addr, error = %err, "inbound Noise/Hello handshake failed");
                 }
                 Err(_) => {
-                    tracing::debug!(%remote_addr, "inbound handshake timed out");
+                    tracing::debug!(%remote_addr, "inbound handshake timed out (slowloris guard)");
                 }
             }
         });
@@ -713,11 +1033,15 @@ impl ChainActor {
         addr: SocketAddr,
         reply: oneshot::Sender<Result<(), NodeError>>,
     ) {
-        if self.is_ip_banned(addr.ip()) {
+        if self.ban_list.is_banned(addr.ip()) {
             let _ = reply.send(Err(NodeError::Network(format!(
                 "IP {} is banned",
                 addr.ip()
             ))));
+            return;
+        }
+        if let Err(reason) = self.check_peer_slot_and_subnet(addr.ip(), PeerDirection::Outbound) {
+            let _ = reply.send(Err(NodeError::Network(reason)));
             return;
         }
         let Ok(local) = self.local_hello() else {
@@ -726,15 +1050,10 @@ impl ChainActor {
         };
         let tx = self.self_tx.clone();
         let noise_priv = self.noise_private.clone();
+        let timeout = self.p2p.handshake_timeout;
         tokio::spawn(async move {
-            let stream = match TcpStream::connect(addr).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = reply.send(Err(NodeError::Network(e.to_string())));
-                    return;
-                }
-            };
-            let res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let res = tokio::time::timeout(timeout, async {
+                let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
                 let (mut transport, remote_static) = connect_noise(stream, &noise_priv)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -750,6 +1069,7 @@ impl ChainActor {
                     let _ = tx
                         .send(ActorMsg::PeerConnected {
                             remote_addr: addr,
+                            direction: PeerDirection::Outbound,
                             hello,
                             remote_static,
                             transport,
@@ -771,15 +1091,28 @@ impl ChainActor {
     fn handle_peer_connected(
         &mut self,
         remote_addr: SocketAddr,
+        direction: PeerDirection,
         hello: PeerHello,
         remote_static: [u8; 32],
         transport: NoiseTransport,
     ) -> Result<(), NodeError> {
-        if self.is_ip_banned(remote_addr.ip()) {
+        if self.ban_list.is_banned(remote_addr.ip()) {
             return Err(NodeError::Network("peer IP is banned".into()));
         }
-        if hello.node_nonce == self.node_nonce {
+        if remote_static == self.local_static_pubkey || hello.node_nonce == self.node_nonce {
             return Err(NodeError::Network("self-connection rejected".into()));
+        }
+        if self
+            .peers
+            .values()
+            .any(|p| p.remote_static == remote_static)
+        {
+            return Err(NodeError::Network(
+                "duplicate connection from same NodeId rejected".into(),
+            ));
+        }
+        if let Err(reason) = self.check_peer_slot_and_subnet(remote_addr.ip(), direction) {
+            return Err(NodeError::Network(reason));
         }
 
         let peer_id = self.next_peer_id;
@@ -801,16 +1134,31 @@ impl ChainActor {
         let entry = PeerEntry {
             remote_addr,
             listen_addr,
+            direction,
             remote_static,
             out_tx,
             disconnect_tx,
             score: 0,
+            msg_bucket: TokenBucket::new(
+                self.p2p.peer_msg_rate_burst,
+                self.p2p.peer_msg_rate_per_sec,
+            ),
+            byte_bucket: TokenBucket::new(self.p2p.peer_bytes_burst, self.p2p.peer_bytes_per_sec),
             tip_height: hello.tip_height,
             tip_work: hello.tip_work,
         };
         self.peers.insert(peer_id, entry);
 
-        // Headers-first sync trigger when peer advertises strictly greater cumulative work.
+        if direction == PeerDirection::Outbound {
+            self.peer_book.mark_connected(remote_addr);
+            self.peer_book.save_atomic();
+        } else if is_valid_peer_addr(listen_addr, self.listen_addr.ip().is_loopback())
+            && listen_addr != self.listen_addr
+        {
+            self.peer_book.insert_or_touch(listen_addr);
+            self.peer_book.save_atomic();
+        }
+
         if let Ok((_, local_meta)) = self.store.tip_meta() {
             if hello.tip_work > local_meta.cumulative_work {
                 if let Ok(locator) = self.store.build_block_locator() {
@@ -822,6 +1170,8 @@ impl ChainActor {
     }
 
     fn disconnect_matching_peers(&mut self, addr: SocketAddr) -> usize {
+        self.peer_book.remove_addr(addr);
+        self.peer_book.save_atomic();
         let ids: Vec<PeerId> = self
             .peers
             .iter()
@@ -854,7 +1204,7 @@ impl ChainActor {
         };
         if let Some(ip) = should_ban {
             tracing::warn!(peer_id, %ip, "banning misbehaving peer");
-            self.banned_ips.insert(ip, Instant::now() + BAN_DURATION);
+            self.ban_list.ban(ip);
             self.disconnect_peer_id(peer_id);
         }
     }
@@ -874,7 +1224,18 @@ impl ChainActor {
         }
     }
 
-    fn handle_peer_message(&mut self, peer_id: PeerId, msg: NetMessage) {
+    fn handle_peer_message(&mut self, peer_id: PeerId, msg: NetMessage, frame_len: usize) {
+        let rate_ok = if let Some(entry) = self.peers.get_mut(&peer_id) {
+            entry.msg_bucket.try_consume(1) && entry.byte_bucket.try_consume(frame_len as u64)
+        } else {
+            return;
+        };
+        if !rate_ok {
+            tracing::warn!(peer_id, frame_len, "peer exceeded message/byte rate limit");
+            self.penalize_peer(peer_id, PENALTY_RATE_LIMIT);
+            return;
+        }
+
         match msg {
             NetMessage::Hello { .. } => {
                 self.penalize_peer(peer_id, PENALTY_MALFORMED);
@@ -884,16 +1245,51 @@ impl ChainActor {
             }
             NetMessage::Pong(_) => {}
             NetMessage::GetPeers => {
-                let addrs: Vec<SocketAddr> = self
-                    .peers
-                    .iter()
-                    .filter(|(&id, _)| id != peer_id)
-                    .map(|(_, e)| e.listen_addr)
-                    .collect();
+                let caller_listen = self.peers.get(&peer_id).map(|e| e.listen_addr);
+                let allow_loopback = self.listen_addr.ip().is_loopback();
+                let mut seen = HashSet::new();
+                let mut addrs = Vec::new();
+                for (&id, entry) in &self.peers {
+                    if id == peer_id {
+                        continue;
+                    }
+                    if is_valid_peer_addr(entry.listen_addr, allow_loopback)
+                        && entry.listen_addr != self.listen_addr
+                        && seen.insert(entry.listen_addr)
+                    {
+                        addrs.push(entry.listen_addr);
+                    }
+                }
+                for addr in self.peer_book.gossip_addrs(MAX_PEERS_PER_MSG) {
+                    if Some(addr) == caller_listen || addr == self.listen_addr {
+                        continue;
+                    }
+                    if is_valid_peer_addr(addr, allow_loopback) && seen.insert(addr) {
+                        addrs.push(addr);
+                        if addrs.len() >= MAX_PEERS_PER_MSG {
+                            break;
+                        }
+                    }
+                }
+                addrs.truncate(MAX_PEERS_PER_MSG);
                 self.send_to(peer_id, NetMessage::Peers(addrs));
             }
-            NetMessage::Peers(_) => {
-                // Deliberately do not auto-dial discovered peers so topology stays explicit.
+            NetMessage::Peers(addrs) => {
+                if addrs.len() > MAX_PEERS_PER_MSG {
+                    self.penalize_peer(peer_id, PENALTY_MALFORMED);
+                    return;
+                }
+                let allow_loopback = self.listen_addr.ip().is_loopback();
+                let mut changed = false;
+                for addr in addrs {
+                    if addr != self.listen_addr && is_valid_peer_addr(addr, allow_loopback) {
+                        self.peer_book.insert_or_touch(addr);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.peer_book.save_atomic();
+                }
             }
             NetMessage::GetHeaders { locator } => {
                 match self
@@ -932,7 +1328,6 @@ impl ChainActor {
             return;
         }
 
-        // Verify linkage and PoW across the returned header batch.
         let mut prev_hash: Option<Hash> = None;
         let mut prev_height: Option<u64> = None;
         let mut needed = Vec::new();
@@ -975,8 +1370,6 @@ impl ChainActor {
             }
             Err(err) => {
                 if let Some(pid) = source {
-                    // Do not penalize benign duplicates or transient fee/balance races;
-                    // penalize invalid signatures or zero-amount spam.
                     if matches!(
                         err,
                         MempoolError::InvalidSignature
@@ -1063,8 +1456,6 @@ impl ChainActor {
 
         self.mempool.on_chain_update(outcome, &self.store);
 
-        // If a reorg resurrected orphaned transactions back into the mempool,
-        // relay them so peers on the winning branch can include them.
         if let Some((reverted_txs, applied_set)) = resurrected_candidates {
             for tx in reverted_txs {
                 let id = tx.tx_id();
@@ -1075,10 +1466,7 @@ impl ChainActor {
             }
         }
 
-        // Cancel active background miner so it restarts on the new tip.
         self.miner_cancel.store(true, Ordering::Relaxed);
-
-        // Gossip the accepted block to all peers except its origin.
         self.broadcast(NetMessage::Block(block.clone()), source);
     }
 
@@ -1210,7 +1598,10 @@ impl ChainActor {
             .values()
             .map(|a| a.balance)
             .sum();
+        let inbound_peers = self.count_direction(PeerDirection::Inbound);
+        let outbound_peers = self.count_direction(PeerDirection::Outbound);
         Ok(NodeStatus {
+            node_id: self.node_id,
             genesis_hash,
             tip_hash,
             height: meta.height,
@@ -1220,6 +1611,8 @@ impl ChainActor {
             emitted_supply: meta.emitted_supply,
             mempool_len: self.mempool.len(),
             peer_count: self.peers.len(),
+            inbound_peers,
+            outbound_peers,
             orphan_count: self.orphans.len(),
             total_supply,
         })
@@ -1231,10 +1624,4 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-/// Convenience helper for callers/tests to open a path as `PathBuf`.
-#[allow(dead_code)]
-pub fn db_exists(path: &Path) -> bool {
-    path.exists()
 }

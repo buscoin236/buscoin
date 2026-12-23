@@ -2,10 +2,12 @@ use buscoin_core::address::{encode_address, parse_address_flexible};
 use buscoin_core::crypto::KeyMaterial;
 use buscoin_core::types::Address;
 use buscoin_node::node::{NodeConfig, NodeHandle};
+use buscoin_node::p2p::config::P2pConfig;
 use buscoin_node::rpc::spawn_rpc;
 use clap::Parser;
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -14,6 +16,10 @@ struct Cli {
     /// Path to the redb chain database file.
     #[arg(long, default_value = "buscoin.redb")]
     db: PathBuf,
+
+    /// Optional path to persistent Noise X25519 identity key (defaults to <db>.nodekey).
+    #[arg(long)]
+    node_key: Option<PathBuf>,
 
     /// TCP address to listen on for inbound P2P peers.
     #[arg(long, default_value = "127.0.0.1:9001")]
@@ -42,6 +48,12 @@ struct Cli {
     /// Number of miner worker threads.
     #[arg(long)]
     threads: Option<usize>,
+}
+
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(base.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn parse_miner_address(opt: Option<String>) -> Result<Address, Box<dyn std::error::Error>> {
@@ -75,9 +87,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .max(1);
 
+    let node_key_path = cli
+        .node_key
+        .unwrap_or_else(|| append_suffix(&cli.db, ".nodekey"));
+    let peer_book_path = append_suffix(&cli.db, ".peers.json");
+
     let handle = NodeHandle::spawn(NodeConfig {
         db_path: cli.db.clone(),
+        node_key_path: Some(node_key_path.clone()),
+        peer_book_path: Some(peer_book_path),
         listen_addr: cli.listen,
+        seeds: cli.peers.clone(),
+        p2p: P2pConfig::default(),
         mine: cli.mine,
         miner_pubkey,
         miner_threads,
@@ -92,6 +113,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let status = handle.status().await?;
     tracing::info!(
+        node_id = %hex::encode(handle.node_id),
+        node_key = %node_key_path.display(),
         listen = %handle.listen_addr,
         rpc = ?rpc_addr.map(|a| a.to_string()),
         miner_address = %encode_address(&miner_pubkey),

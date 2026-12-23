@@ -1,9 +1,11 @@
 use crate::p2p::noise::{NoiseError, NoiseTransport};
 use bincode::Options;
 use buscoin_core::params::MAX_P2P_FRAME_BYTES;
-use buscoin_core::types::{Block, BlockHeader, Hash, Transaction};
+use buscoin_core::types::{bounded_bincode_deserialize, Block, BlockHeader, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+
+pub const MAX_PEERS_PER_MSG: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NetMessage {
@@ -29,16 +31,15 @@ pub enum NetMessage {
     Pong(u64),
 }
 
-pub fn bincode_options() -> impl Options {
-    bincode::DefaultOptions::new().with_limit(MAX_P2P_FRAME_BYTES as u64)
-}
-
 pub fn encode_msg(msg: &NetMessage) -> Result<Vec<u8>, bincode::Error> {
-    bincode_options().serialize(msg)
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_P2P_FRAME_BYTES as u64)
+        .serialize(msg)
 }
 
 pub fn decode_msg(bytes: &[u8]) -> Result<NetMessage, bincode::Error> {
-    bincode_options().deserialize(bytes)
+    bounded_bincode_deserialize(bytes, MAX_P2P_FRAME_BYTES as u64)
 }
 
 #[derive(Debug)]

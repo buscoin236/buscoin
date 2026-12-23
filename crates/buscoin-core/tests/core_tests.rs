@@ -11,7 +11,8 @@ use buscoin_core::pow::{
     block_work, lwma_next_target, median_time_past, meets_target, mine_header,
 };
 use buscoin_core::types::{
-    compute_state_root, compute_tx_root, AccountState, Address, Block, BlockHeader, Transaction,
+    compute_state_root, compute_tx_root, decode_block_bounded, decode_tx_bounded, AccountState,
+    Address, Block, BlockHeader, Transaction,
 };
 use ruint::aliases::U256;
 use std::collections::BTreeMap;
@@ -303,4 +304,95 @@ fn domain_separated_merkle_and_state_roots_differ() {
 
     let empty_state = BTreeMap::new();
     assert_ne!(compute_state_root(&empty_state), compute_tx_root(&[]));
+}
+
+#[test]
+fn bounded_bincode_rejects_oom_trailing_bytes_and_mutated_inputs() {
+    let alice = standard_key(14);
+    let bob = standard_key(15);
+    let tx = signed_min_fee(&alice, bob.address(), STOPS_PER_BUS, 0);
+
+    // 1. Exact layout match with bincode::serialize.
+    let encoded = bincode::serialize(&tx).unwrap();
+    let decoded = decode_tx_bounded(&encoded).unwrap();
+    assert_eq!(decoded, tx);
+    assert!(decoded.verify_signature());
+
+    // 2. Trailing byte payload rejected.
+    let mut with_trailing = encoded.clone();
+    with_trailing.push(0x42);
+    assert!(decode_tx_bounded(&with_trailing).is_err());
+
+    // 3. Crafted OOM payload: tiny buffer declaring u64::MAX length vector.
+    let mut oom_payload = Vec::new();
+    oom_payload.extend_from_slice(&CHAIN_ID.to_le_bytes());
+    oom_payload.extend_from_slice(&[0u8; 32]); // from
+    oom_payload.extend_from_slice(&[0u8; 32]); // to
+    oom_payload.extend_from_slice(&1u64.to_le_bytes()); // amount
+    oom_payload.extend_from_slice(&1u64.to_le_bytes()); // fee
+    oom_payload.extend_from_slice(&0u64.to_le_bytes()); // nonce
+    oom_payload.extend_from_slice(&0u32.to_le_bytes()); // StandardHybrid variant
+    oom_payload.extend_from_slice(&[0u8; 32]); // ed25519 pk
+    oom_payload.extend_from_slice(&u64::MAX.to_le_bytes()); // malicious Vec len!
+    assert!(decode_tx_bounded(&oom_payload).is_err());
+
+    // Same for Block: tiny buffer with u64::MAX tx vec length.
+    let header = BlockHeader::new_template(
+        1,
+        1_766_400_060,
+        [0u8; 32],
+        [0u8; 32],
+        [0u8; 32],
+        bob.address(),
+        MAX_TARGET_BYTES,
+    );
+    let mut oom_block = bincode::serialize(&header).unwrap();
+    oom_block.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode_block_bounded(&oom_block).is_err());
+
+    // 4. Deterministic 500-iteration mutation fuzzing against tx & block decoders/verifiers.
+    let valid_block = Block {
+        header: mine_header(BlockHeader::new_template(
+            1,
+            1_766_400_060,
+            [0u8; 32],
+            compute_tx_root(std::slice::from_ref(&tx)),
+            [0u8; 32],
+            bob.address(),
+            MAX_TARGET_BYTES,
+        )),
+        transactions: vec![tx],
+    };
+    let valid_blk_bytes = bincode::serialize(&valid_block).unwrap();
+    assert!(decode_block_bounded(&valid_blk_bytes).is_ok());
+
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+
+    for iter in 0..520u64 {
+        let mut mutated_tx = encoded.clone();
+        let idx = (next_u64() as usize) % mutated_tx.len();
+        mutated_tx[idx] ^= (next_u64() as u8) | 1;
+        if iter % 5 == 0 {
+            mutated_tx.truncate((next_u64() as usize) % mutated_tx.len().max(1));
+        }
+        if let Ok(t) = decode_tx_bounded(&mutated_tx) {
+            let _ = t.verify_signature();
+        }
+
+        let mut mutated_blk = valid_blk_bytes.clone();
+        let bidx = (next_u64() as usize) % mutated_blk.len();
+        mutated_blk[bidx] ^= (next_u64() as u8) | 1;
+        if iter % 7 == 0 {
+            mutated_blk.truncate((next_u64() as usize) % mutated_blk.len().max(1));
+        }
+        if let Ok(b) = decode_block_bounded(&mutated_blk) {
+            let _ = validate_block_structure(&b);
+        }
+    }
 }

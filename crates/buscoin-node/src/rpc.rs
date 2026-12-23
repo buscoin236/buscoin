@@ -6,7 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use buscoin_core::address::{encode_address, parse_address_flexible};
 use buscoin_core::params::{block_reward, CHAIN_ID, MAX_RPC_BODY_BYTES, MAX_SUPPLY_STOPS};
-use buscoin_core::types::{Block, Hash, Transaction};
+use buscoin_core::types::{decode_tx_bounded, Block, Hash, Transaction};
 use serde::Serialize;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -23,6 +23,7 @@ struct ErrorResponse {
 
 #[derive(Serialize)]
 struct InfoResponse {
+    node_id: String,
     chain_id: u32,
     height: u64,
     tip_hash: String,
@@ -117,6 +118,7 @@ pub async fn spawn_rpc(handle: NodeHandle, addr: SocketAddr) -> Result<SocketAdd
 async fn get_info(State(state): State<RpcState>) -> Response {
     match state.handle.status().await {
         Ok(st) => Json(InfoResponse {
+            node_id: hex::encode(st.node_id),
             chain_id: CHAIN_ID,
             height: st.height,
             tip_hash: hex::encode(st.tip_hash),
@@ -248,5 +250,5 @@ fn parse_tx_payload(body: &[u8]) -> Result<Transaction, String> {
 
 fn decode_hex_tx(hex_str: &str) -> Result<Transaction, String> {
     let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex payload: {e}"))?;
-    bincode::deserialize(&raw).map_err(|e| format!("invalid bincode transaction: {e}"))
+    decode_tx_bounded(&raw).map_err(|e| format!("invalid bounded bincode transaction: {e}"))
 }

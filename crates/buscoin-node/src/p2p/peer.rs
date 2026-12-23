@@ -3,16 +3,21 @@ use crate::p2p::noise::NoiseTransport;
 use crate::p2p::protocol::{decode_msg, encode_msg, recv_msg, send_msg, NetMessage, ProtoError};
 use buscoin_core::types::Hash;
 use std::net::SocketAddr;
-use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PENALTY_INVALID_TX: u32 = 25;
 pub const PENALTY_MALFORMED: u32 = 25;
+pub const PENALTY_RATE_LIMIT: u32 = 50;
 pub const PENALTY_INVALID_BLOCK: u32 = 100;
 pub const BAN_THRESHOLD: u32 = 100;
 
 pub type PeerId = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerDirection {
+    Inbound,
+    Outbound,
+}
 
 #[derive(Clone, Debug)]
 pub struct LocalHello {
@@ -182,17 +187,30 @@ pub fn spawn_peer_io(
                 item = reader.read_frame() => {
                     match item {
                         Ok(Some(buf)) => {
+                            let frame_len = buf.len();
                             match decode_msg(&buf) {
                                 Ok(msg) => {
-                                    if event_tx.send(ActorMsg::PeerMessage { peer_id, msg }).await.is_err() {
+                                    if event_tx
+                                        .send(ActorMsg::PeerMessage {
+                                            peer_id,
+                                            msg,
+                                            frame_len,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
                                 Err(err) => {
-                                    if event_tx.send(ActorMsg::PeerDecodeError {
-                                        peer_id,
-                                        reason: err.to_string(),
-                                    }).await.is_err() {
+                                    if event_tx
+                                        .send(ActorMsg::PeerDecodeError {
+                                            peer_id,
+                                            reason: err.to_string(),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }

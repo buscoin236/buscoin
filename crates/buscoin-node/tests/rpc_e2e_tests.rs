@@ -44,13 +44,11 @@ impl Drop for TempPath {
 }
 
 async fn spawn_node(db_path: PathBuf, miner_pubkey: Address) -> NodeHandle {
-    NodeHandle::spawn(NodeConfig {
+    NodeHandle::spawn(NodeConfig::for_test(
         db_path,
-        listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        mine: false,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         miner_pubkey,
-        miner_threads: 2,
-    })
+    ))
     .await
     .expect("node spawn should succeed")
 }
@@ -74,6 +72,7 @@ where
 
 #[derive(Deserialize)]
 struct InfoResp {
+    node_id: String,
     chain_id: u32,
     height: u64,
     tip_hash: String,
@@ -205,6 +204,7 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
         .json()
         .await
         .unwrap();
+    assert_eq!(info_b.node_id, hex::encode(node_b.node_id));
     assert_eq!(info_b.chain_id, CHAIN_ID);
     assert_eq!(info_b.height, 2);
     assert_eq!(info_b.tip_hash, hex::encode(tip2));

@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 axum = "0.7"
 bincode = "1.3"
+blake3 = "1.5"
 buscoin-core = { path = "../buscoin-core" }
 buscoin-storage = { path = "../buscoin-storage" }
 clap = { version = "4.5", features = ["derive"] }

@@ -54,13 +54,11 @@ fn min_fee(sender: &KeyMaterial, to: Address, amount: u64, nonce: u64) -> Transa
 }
 
 async fn spawn_node(db_path: PathBuf, miner_pubkey: Address) -> NodeHandle {
-    NodeHandle::spawn(NodeConfig {
+    NodeHandle::spawn(NodeConfig::for_test(
         db_path,
-        listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        mine: false,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         miner_pubkey,
-        miner_threads: 2,
-    })
+    ))
     .await
     .expect("node spawn should succeed")
 }

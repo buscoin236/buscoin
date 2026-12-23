@@ -1,6 +1,10 @@
 use buscoin_core::params::MAX_P2P_FRAME_BYTES;
+use buscoin_core::types::Hash;
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::{Builder, Keypair, StatelessTransportState};
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -10,6 +14,7 @@ pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 pub const NOISE_MAX_MSG: usize = 65_535;
 pub const NOISE_TAG_LEN: usize = 16;
 pub const NOISE_MAX_PLAINTEXT: usize = NOISE_MAX_MSG - NOISE_TAG_LEN; // 65_519 bytes
+const CTX_NODE_ID: &str = "buscoin.v1.node_id";
 
 #[derive(Debug)]
 pub enum NoiseError {
@@ -53,8 +58,141 @@ impl From<snow::Error> for NoiseError {
     }
 }
 
+/// Derives the deterministic 32-byte `NodeId` from a static X25519 public key.
+pub fn derive_node_id(static_pubkey: &[u8; 32]) -> Hash {
+    *blake3::Hasher::new_derive_key(CTX_NODE_ID)
+        .update(static_pubkey)
+        .finalize()
+        .as_bytes()
+}
+
 pub fn generate_static_keypair() -> Result<Keypair, NoiseError> {
     Ok(Builder::new(NOISE_PATTERN.parse()?).generate_keypair()?)
+}
+
+pub fn keypair_from_private(private: &[u8; 32]) -> Result<Keypair, NoiseError> {
+    let mut dh = DefaultResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or_else(|| NoiseError::HandshakeFailed("missing Curve25519 DH".into()))?;
+    dh.set(private);
+    Ok(Keypair {
+        private: dh.privkey().to_vec(),
+        public: dh.pubkey().to_vec(),
+    })
+}
+
+/// Loads an existing 32-byte static X25519 Noise key from `path` or generates and
+/// atomically persists a new one with Unix `0600` permissions.
+pub fn load_or_create_node_key(path: &Path) -> Result<Keypair, NoiseError> {
+    if path.exists() {
+        let bytes = std::fs::read(path)?;
+        let priv_arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            NoiseError::HandshakeFailed(format!(
+                "node key file {} must be exactly 32 bytes",
+                path.display()
+            ))
+        })?;
+        return keypair_from_private(&priv_arr);
+    }
+
+    let kp = generate_static_keypair()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut suffix = [0u8; 8];
+    let mut rng_buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = io::Read::read_exact(&mut f, &mut rng_buf);
+        suffix = rng_buf;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("nodekey"),
+        hex::encode(suffix)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&kp.private)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path)?;
+    Ok(kp)
+}
+
+/// Pure in-memory parser for the first decrypted Noise chunk header.
+/// Validates `total_len <= MAX_P2P_FRAME_BYTES` before any full-frame allocation.
+pub fn parse_logical_frame_header(first_chunk_pt: &[u8]) -> Result<(usize, &[u8]), NoiseError> {
+    if first_chunk_pt.len() < 4 {
+        return Err(NoiseError::MalformedChunk(
+            "first chunk shorter than 4-byte length prefix".into(),
+        ));
+    }
+    let total_len = u32::from_be_bytes([
+        first_chunk_pt[0],
+        first_chunk_pt[1],
+        first_chunk_pt[2],
+        first_chunk_pt[3],
+    ]) as usize;
+    if total_len > MAX_P2P_FRAME_BYTES {
+        return Err(NoiseError::FrameTooLarge(total_len));
+    }
+    let first_data = &first_chunk_pt[4..];
+    if first_data.len() > total_len {
+        return Err(NoiseError::MalformedChunk(
+            "chunk data exceeds declared frame length".into(),
+        ));
+    }
+    Ok((total_len, first_data))
+}
+
+/// Pure in-memory chunked frame reassembler (used by fuzz targets and adversarial tests).
+pub fn reassemble_noise_chunks(chunks: &[&[u8]]) -> Result<Vec<u8>, NoiseError> {
+    let Some((&first, rest)) = chunks.split_first() else {
+        return Err(NoiseError::MalformedChunk("empty chunk stream".into()));
+    };
+    let (total_len, first_data) = parse_logical_frame_header(first)?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(first_data);
+
+    for &chunk in rest {
+        if out.len() >= total_len {
+            return Err(NoiseError::MalformedChunk(
+                "unexpected trailing chunk after frame completion".into(),
+            ));
+        }
+        if out.len() + chunk.len() > total_len {
+            return Err(NoiseError::MalformedChunk(
+                "continuation chunk exceeds declared frame length".into(),
+            ));
+        }
+        out.extend_from_slice(chunk);
+    }
+
+    if out.len() < total_len {
+        return Err(NoiseError::MalformedChunk(
+            "unexpected EOF mid-frame".into(),
+        ));
+    }
+    Ok(out)
 }
 
 async fn write_hs_msg(stream: &mut TcpStream, msg: &[u8]) -> Result<(), NoiseError> {
@@ -250,24 +388,7 @@ impl NoiseReader {
         let Some(first_pt) = self.read_decrypted_chunk(true).await? else {
             return Ok(None);
         };
-        if first_pt.len() < 4 {
-            return Err(NoiseError::MalformedChunk(
-                "first chunk shorter than 4-byte length prefix".into(),
-            ));
-        }
-
-        let total_len =
-            u32::from_be_bytes([first_pt[0], first_pt[1], first_pt[2], first_pt[3]]) as usize;
-        if total_len > MAX_P2P_FRAME_BYTES {
-            return Err(NoiseError::FrameTooLarge(total_len));
-        }
-
-        let first_data = &first_pt[4..];
-        if first_data.len() > total_len {
-            return Err(NoiseError::MalformedChunk(
-                "chunk data exceeds declared frame length".into(),
-            ));
-        }
+        let (total_len, first_data) = parse_logical_frame_header(&first_pt)?;
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(first_data);

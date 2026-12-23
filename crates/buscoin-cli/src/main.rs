@@ -71,6 +71,7 @@ enum WalletCmd {
 
 #[derive(Deserialize)]
 struct InfoResp {
+    node_id: String,
     chain_id: u32,
     height: u64,
     tip_hash: String,
@@ -132,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Info { rpc } => {
             let url = format!("{}/v1/info", trim_rpc(&rpc));
             let resp: InfoResp = client.get(&url).send()?.error_for_status()?.json()?;
+            println!("node_id:              {}", resp.node_id);
             println!("chain_id:             0x{:08x}", resp.chain_id);
             println!("height:               {}", resp.height);
             println!("tip_hash:             {}", resp.tip_hash);

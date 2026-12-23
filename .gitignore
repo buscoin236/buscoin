@@ -6,3 +6,6 @@
 .vscode/
 .idea/
 .antigravity/
+
+*.nodekey
+*.peers.json

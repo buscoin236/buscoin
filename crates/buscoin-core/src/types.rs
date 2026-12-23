@@ -1,5 +1,7 @@
 use crate::crypto::{derive_address, verify_bundle, KeyMaterial, PublicKeyBundle, SignatureBundle};
-use crate::params::{CHAIN_ID, PROTOCOL_VERSION};
+use crate::params::{CHAIN_ID, MAX_BLOCK_BYTES, MAX_TX_BYTES, PROTOCOL_VERSION};
+use bincode::Options;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -214,6 +216,27 @@ pub fn compute_tx_root(txs: &[Transaction]) -> Hash {
         layer = next;
     }
     layer[0]
+}
+
+/// Strictly bounded bincode deserialization matching `bincode::serialize` wire layout
+/// (fixed-width integers, little-endian, exact size cap, and no trailing bytes).
+pub fn bounded_bincode_deserialize<T: DeserializeOwned>(
+    bytes: &[u8],
+    limit: u64,
+) -> Result<T, bincode::Error> {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(limit)
+        .reject_trailing_bytes()
+        .deserialize(bytes)
+}
+
+pub fn decode_tx_bounded(bytes: &[u8]) -> Result<Transaction, bincode::Error> {
+    bounded_bincode_deserialize(bytes, MAX_TX_BYTES as u64)
+}
+
+pub fn decode_block_bounded(bytes: &[u8]) -> Result<Block, bincode::Error> {
+    bounded_bincode_deserialize(bytes, MAX_BLOCK_BYTES as u64)
 }
 
 /// Deterministic commitment over canonically ordered non-empty accounts.
