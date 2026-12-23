@@ -58,17 +58,17 @@ pub enum SubmitOutcome {
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("database open error: {0}")]
-    Database(#[from] redb::DatabaseError),
+    Database(#[source] Box<redb::DatabaseError>),
     #[error("database error: {0}")]
-    Db(#[from] redb::Error),
+    Db(#[source] Box<redb::Error>),
     #[error("table error: {0}")]
-    Table(#[from] redb::TableError),
+    Table(#[source] Box<redb::TableError>),
     #[error("storage error: {0}")]
-    Storage(#[from] redb::StorageError),
+    Storage(#[source] Box<redb::StorageError>),
     #[error("transaction error: {0}")]
-    Txn(#[from] redb::TransactionError),
+    Txn(#[source] Box<redb::TransactionError>),
     #[error("commit error: {0}")]
-    Commit(#[from] redb::CommitError),
+    Commit(#[source] Box<redb::CommitError>),
     #[error("codec error: {0}")]
     Codec(#[from] bincode::Error),
     #[error("consensus error: {0}")]
@@ -78,6 +78,27 @@ pub enum StorageError {
     #[error("chain is not initialized with genesis")]
     NotInitialized,
 }
+
+macro_rules! impl_boxed_from {
+    ($($err:ty => $variant:ident),+ $(,)?) => {
+        $(
+            impl From<$err> for StorageError {
+                fn from(err: $err) -> Self {
+                    Self::$variant(Box::new(err))
+                }
+            }
+        )+
+    };
+}
+
+impl_boxed_from!(
+    redb::DatabaseError => Database,
+    redb::Error => Db,
+    redb::TableError => Table,
+    redb::StorageError => Storage,
+    redb::TransactionError => Txn,
+    redb::CommitError => Commit,
+);
 
 pub struct ChainStore {
     db: Database,

@@ -204,7 +204,7 @@ pub fn compute_tx_root(txs: &[Transaction]) -> Hash {
         .collect();
 
     while layer.len() > 1 {
-        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
             let mut h = blake3::Hasher::new_derive_key(CTX_MERKLE_NODE);
             h.update(&pair[0]);

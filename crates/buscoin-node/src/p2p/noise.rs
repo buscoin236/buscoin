@@ -303,7 +303,7 @@ impl NoiseReader {
         }
 
         let ct_len = u16::from_be_bytes(len_buf) as usize;
-        if ct_len < NOISE_TAG_LEN || ct_len > NOISE_MAX_MSG {
+        if !(NOISE_TAG_LEN..=NOISE_MAX_MSG).contains(&ct_len) {
             return Err(NoiseError::MalformedChunk(format!(
                 "invalid ciphertext chunk len {ct_len}"
             )));

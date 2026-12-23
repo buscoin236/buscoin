@@ -202,12 +202,10 @@ impl NodeHandle {
 
         let mut actor = ChainActor::new(
             store,
+            &config,
             listen_addr,
             node_nonce,
             noise_kp.private,
-            config.mine,
-            config.miner_pubkey,
-            config.miner_threads.max(1),
             tx.clone(),
         );
 
@@ -502,15 +500,12 @@ struct ChainActor {
 }
 
 impl ChainActor {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         store: ChainStore,
+        config: &NodeConfig,
         listen_addr: SocketAddr,
         node_nonce: u64,
         noise_private: Vec<u8>,
-        mine_enabled: bool,
-        miner_pubkey: Address,
-        miner_threads: usize,
         self_tx: mpsc::Sender<ActorMsg>,
     ) -> Self {
         Self {
@@ -524,9 +519,9 @@ impl ChainActor {
             listen_addr,
             node_nonce,
             noise_private,
-            mine_enabled,
-            miner_pubkey,
-            miner_threads,
+            mine_enabled: config.mine,
+            miner_pubkey: config.miner_pubkey,
+            miner_threads: config.miner_threads.max(1),
             miner_cancel: Arc::new(AtomicBool::new(false)),
             mining_in_flight: false,
             next_peer_id: 1,
