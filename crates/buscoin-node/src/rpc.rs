@@ -78,6 +78,35 @@ struct BlockResponse {
 }
 
 #[derive(Serialize)]
+struct AccountStateJson {
+    balance: u64,
+    nonce: u64,
+}
+
+#[derive(Serialize)]
+struct ProofLeafJson {
+    address: String,
+    balance: u64,
+    nonce: u64,
+}
+
+#[derive(Serialize)]
+struct SmtProofJson {
+    siblings: Vec<String>,
+    leaf: Option<ProofLeafJson>,
+}
+
+#[derive(Serialize)]
+struct AccountProofResponse {
+    height: u64,
+    block_hash: String,
+    header: BlockHeaderResponse,
+    address: String,
+    account: Option<AccountStateJson>,
+    proof: SmtProofJson,
+}
+
+#[derive(Serialize)]
 struct SubmitTxResponse {
     tx_id: String,
     status: &'static str,
@@ -92,6 +121,7 @@ pub fn build_router(handle: NodeHandle) -> Router {
     Router::new()
         .route("/v1/info", get(get_info))
         .route("/v1/account/:address", get(get_account))
+        .route("/v1/proof/:address", get(get_proof))
         .route("/v1/block/:id", get(get_block))
         .route("/v1/tx", post(submit_tx))
         .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES))
@@ -131,6 +161,51 @@ async fn get_info(State(state): State<RpcState>) -> Response {
             mempool_size: st.mempool_len,
         })
         .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn get_proof(State(state): State<RpcState>, Path(raw_addr): Path<String>) -> Response {
+    let addr = match parse_address_flexible(&raw_addr) {
+        Ok(a) => a,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    match state.handle.account_proof(addr).await {
+        Ok(bundle) => {
+            let h = bundle.header;
+            let header = BlockHeaderResponse {
+                version: h.version,
+                height: h.height,
+                timestamp: h.timestamp,
+                prev_hash: hex::encode(h.prev_hash),
+                tx_root: hex::encode(h.tx_root),
+                state_root: hex::encode(h.state_root),
+                miner: encode_address(&h.miner),
+                target: hex::encode(h.target),
+                nonce: h.nonce,
+                hash: hex::encode(bundle.block_hash),
+            };
+            let account = bundle.account.map(|a| AccountStateJson {
+                balance: a.balance,
+                nonce: a.nonce,
+            });
+            let leaf = bundle.proof.leaf.map(|(leaf_addr, st)| ProofLeafJson {
+                address: encode_address(&leaf_addr),
+                balance: st.balance,
+                nonce: st.nonce,
+            });
+            let siblings = bundle.proof.siblings.iter().map(hex::encode).collect();
+
+            Json(AccountProofResponse {
+                height: bundle.height,
+                block_hash: hex::encode(bundle.block_hash),
+                header,
+                address: encode_address(&addr),
+                account,
+                proof: SmtProofJson { siblings, leaf },
+            })
+            .into_response()
+        }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }

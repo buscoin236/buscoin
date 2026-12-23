@@ -1,11 +1,10 @@
 use crate::params::{
-    block_reward, MAX_BLOCK_BYTES, MAX_TXS_PER_BLOCK, MAX_TX_BYTES, MIN_FEE_PER_BYTE,
-    PROTOCOL_VERSION,
+    block_reward, GENESIS_MINER, GENESIS_TIMESTAMP, MAX_BLOCK_BYTES, MAX_TARGET_BYTES,
+    MAX_TXS_PER_BLOCK, MAX_TX_BYTES, MIN_FEE_PER_BYTE, PROTOCOL_VERSION,
 };
-use crate::pow::meets_target;
-use crate::types::{
-    compute_state_root, compute_tx_root, AccountState, Address, Block, Hash, Transaction,
-};
+use crate::pow::{meets_target, mine_header};
+use crate::smt::{InMemorySmtStore, SmtError, SmtWriteStore, SparseMerkleTree};
+use crate::types::{compute_tx_root, AccountState, Address, Block, BlockHeader, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -46,12 +45,34 @@ pub enum ConsensusError {
     Overflow,
     #[error("state_root mismatch")]
     BadStateRoot,
+    #[error("SMT error: {0}")]
+    Smt(#[from] SmtError),
+    #[error("account lookup error: {0}")]
+    AccountLookup(String),
 }
 
 /// Captures exact pre-block state for every modified account so rollbacks are O(block_txs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UndoLog {
     pub entries: Vec<(Address, Option<AccountState>)>,
+}
+
+pub trait AccountLookup {
+    fn get_account(&self, addr: &Address) -> Result<Option<AccountState>, ConsensusError>;
+}
+
+impl AccountLookup for BTreeMap<Address, AccountState> {
+    fn get_account(&self, addr: &Address) -> Result<Option<AccountState>, ConsensusError> {
+        Ok(self.get(addr).cloned())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockTransition {
+    pub modified_accounts: BTreeMap<Address, AccountState>,
+    pub undo_log: UndoLog,
+    pub state_root: Hash,
+    pub reward: u64,
 }
 
 /// Context-free checks runnable on any incoming block before touching account state.
@@ -100,22 +121,29 @@ pub fn validate_block_structure(block: &Block) -> Result<(), ConsensusError> {
     Ok(())
 }
 
-/// Pure deterministic state transition on an in-memory snapshot.
-/// Returns `(next_state, undo_log, new_state_root, block_reward)` without mutating `state` if any check fails.
-pub fn execute_block_txs(
-    state: &BTreeMap<Address, AccountState>,
+/// Pure deterministic $O(k \log N)$ state transition using lazy account lookup and an SMT store.
+/// Applies only touched accounts to `smt_store` and computes the canonical 256-bit SMT `state_root`.
+pub fn execute_block_txs<A: AccountLookup, S: SmtWriteStore>(
+    accounts: &A,
+    smt_store: &mut S,
     emitted_before: u64,
     miner: Address,
     txs: &[Transaction],
-) -> Result<(BTreeMap<Address, AccountState>, UndoLog, Hash, u64), ConsensusError> {
-    let mut next = state.clone();
+) -> Result<BlockTransition, ConsensusError> {
+    let mut working: BTreeMap<Address, AccountState> = BTreeMap::new();
     let mut touched_before: BTreeMap<Address, Option<AccountState>> = BTreeMap::new();
     let mut total_fees: u64 = 0;
 
-    let mut record_original = |addr: Address, current: &BTreeMap<Address, AccountState>| {
-        touched_before
-            .entry(addr)
-            .or_insert_with(|| current.get(&addr).cloned());
+    let ensure_loaded = |addr: Address,
+                         working: &mut BTreeMap<Address, AccountState>,
+                         touched_before: &mut BTreeMap<Address, Option<AccountState>>|
+     -> Result<(), ConsensusError> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = working.entry(addr) {
+            let orig = accounts.get_account(&addr)?;
+            touched_before.entry(addr).or_insert_with(|| orig.clone());
+            entry.insert(orig.unwrap_or_default());
+        }
+        Ok(())
     };
 
     for tx in txs {
@@ -131,50 +159,101 @@ pub fn execute_block_txs(
             .checked_add(tx.fee)
             .ok_or(ConsensusError::Overflow)?;
 
-        record_original(tx.from, &next);
-        record_original(tx.to, &next);
+        ensure_loaded(tx.from, &mut working, &mut touched_before)?;
+        ensure_loaded(tx.to, &mut working, &mut touched_before)?;
 
-        let sender = next.entry(tx.from).or_default();
-        if tx.nonce != sender.nonce {
-            return Err(ConsensusError::BadNonce {
-                expected: sender.nonce,
-                got: tx.nonce,
-            });
+        {
+            let sender = working
+                .get_mut(&tx.from)
+                .expect("sender was just inserted into working map");
+            if tx.nonce != sender.nonce {
+                return Err(ConsensusError::BadNonce {
+                    expected: sender.nonce,
+                    got: tx.nonce,
+                });
+            }
+            if sender.balance < total_cost {
+                return Err(ConsensusError::InsufficientBalance);
+            }
+            sender.balance -= total_cost;
+            sender.nonce = sender
+                .nonce
+                .checked_add(1)
+                .ok_or(ConsensusError::Overflow)?;
         }
-        if sender.balance < total_cost {
-            return Err(ConsensusError::InsufficientBalance);
-        }
-        sender.balance -= total_cost;
-        sender.nonce = sender
-            .nonce
-            .checked_add(1)
-            .ok_or(ConsensusError::Overflow)?;
 
-        let recipient = next.entry(tx.to).or_default();
-        recipient.balance = recipient
-            .balance
-            .checked_add(tx.amount)
-            .ok_or(ConsensusError::Overflow)?;
+        {
+            let recipient = working
+                .get_mut(&tx.to)
+                .expect("recipient was just inserted into working map");
+            recipient.balance = recipient
+                .balance
+                .checked_add(tx.amount)
+                .ok_or(ConsensusError::Overflow)?;
+        }
 
         total_fees = total_fees
             .checked_add(tx.fee)
             .ok_or(ConsensusError::Overflow)?;
     }
 
-    record_original(miner, &next);
+    ensure_loaded(miner, &mut working, &mut touched_before)?;
     let reward = block_reward(emitted_before);
-    let miner_acct = next.entry(miner).or_default();
-    miner_acct.balance = miner_acct
-        .balance
-        .checked_add(reward)
-        .and_then(|b| b.checked_add(total_fees))
-        .ok_or(ConsensusError::Overflow)?;
+    {
+        let miner_acct = working
+            .get_mut(&miner)
+            .expect("miner was just inserted into working map");
+        miner_acct.balance = miner_acct
+            .balance
+            .checked_add(reward)
+            .and_then(|b| b.checked_add(total_fees))
+            .ok_or(ConsensusError::Overflow)?;
+    }
 
-    next.retain(|_, acct| !acct.is_empty());
+    let mut smt = SparseMerkleTree::new(smt_store);
+    for (&addr, acct) in &working {
+        let normalized = if acct.is_empty() {
+            None
+        } else {
+            Some(acct.clone())
+        };
+        smt.update(addr, normalized)?;
+    }
+    let state_root = smt.root()?;
 
-    let root = compute_state_root(&next);
-    let undo = UndoLog {
-        entries: touched_before.into_iter().collect(),
+    Ok(BlockTransition {
+        modified_accounts: working,
+        undo_log: UndoLog {
+            entries: touched_before.into_iter().collect(),
+        },
+        state_root,
+        reward,
+    })
+}
+
+/// Builds the deterministic v1.0 Genesis block for `genesis_miner` using the canonical SMT.
+pub fn genesis_block_with_miner(genesis_miner: Address) -> (Block, BlockTransition) {
+    let empty: BTreeMap<Address, AccountState> = BTreeMap::new();
+    let mut mem_smt = InMemorySmtStore::new();
+    let transition = execute_block_txs(&empty, &mut mem_smt, 0, genesis_miner, &[])
+        .expect("genesis state transition must succeed");
+    let header = mine_header(BlockHeader::new_template(
+        0,
+        GENESIS_TIMESTAMP,
+        [0u8; 32],
+        compute_tx_root(&[]),
+        transition.state_root,
+        genesis_miner,
+        MAX_TARGET_BYTES,
+    ));
+    let block = Block {
+        header,
+        transactions: vec![],
     };
-    Ok((next, undo, root, reward))
+    (block, transition)
+}
+
+/// Builds the canonical v1.0 Genesis block with `GENESIS_MINER`.
+pub fn genesis_block() -> Block {
+    genesis_block_with_miner(GENESIS_MINER).0
 }

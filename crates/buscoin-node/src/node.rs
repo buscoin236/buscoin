@@ -18,7 +18,7 @@ use buscoin_core::consensus::{validate_block_structure, ConsensusError};
 use buscoin_core::params::{CHAIN_ID, MAX_TXS_PER_BLOCK, PROTOCOL_VERSION};
 use buscoin_core::pow::meets_target;
 use buscoin_core::types::{AccountState, Address, Block, BlockHeader, Hash, Transaction};
-use buscoin_storage::{ChainStore, StorageError, SubmitOutcome};
+use buscoin_storage::{AccountProofBundle, ChainStore, StorageError, SubmitOutcome};
 use rand::RngCore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -192,6 +192,10 @@ pub enum ActorMsg {
     GetAccountInfo {
         addr: Address,
         reply: oneshot::Sender<Result<AccountInfo, NodeError>>,
+    },
+    GetAccountProof {
+        addr: Address,
+        reply: oneshot::Sender<Result<AccountProofBundle, NodeError>>,
     },
     GetBlock {
         hash: Hash,
@@ -385,6 +389,15 @@ impl NodeHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ActorMsg::GetAccountInfo { addr, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn account_proof(&self, addr: Address) -> Result<AccountProofBundle, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetAccountProof { addr, reply })
             .await
             .map_err(|_| NodeError::ActorClosed)?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
@@ -778,6 +791,9 @@ impl ChainActor {
                     }
                 });
                 let _ = reply.send(res.map_err(NodeError::from));
+            }
+            ActorMsg::GetAccountProof { addr, reply } => {
+                let _ = reply.send(self.store.get_account_proof(&addr).map_err(NodeError::from));
             }
             ActorMsg::GetBlock { hash, reply } => {
                 let _ = reply.send(self.store.get_block(&hash).map_err(NodeError::from));
@@ -1516,14 +1532,9 @@ impl ChainActor {
         let txs = self
             .mempool
             .select_for_block(MAX_TXS_PER_BLOCK, &self.store);
-        let base_state = self.store.snapshot_accounts()?;
-        Ok(self.store.build_block_template(
-            parent_hash,
-            miner_pubkey,
-            timestamp,
-            txs,
-            &base_state,
-        )?)
+        Ok(self
+            .store
+            .build_block_template(parent_hash, miner_pubkey, timestamp, txs)?)
     }
 
     fn handle_mine_one_block(

@@ -39,3 +39,10 @@ path = "fuzz_targets/fuzz_block_validate.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_smt_proof"
+path = "fuzz_targets/fuzz_smt_proof.rs"
+test = false
+doc = false
+bench = false

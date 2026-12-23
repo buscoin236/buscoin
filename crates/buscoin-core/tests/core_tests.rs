@@ -10,9 +10,10 @@ use buscoin_core::params::{
 use buscoin_core::pow::{
     block_work, lwma_next_target, median_time_past, meets_target, mine_header,
 };
+use buscoin_core::smt::{compute_smt_root, InMemorySmtStore, EMPTY_HASH};
 use buscoin_core::types::{
-    compute_state_root, compute_tx_root, decode_block_bounded, decode_tx_bounded, AccountState,
-    Address, Block, BlockHeader, Transaction,
+    compute_tx_root, decode_block_bounded, decode_tx_bounded, AccountState, Address, Block,
+    BlockHeader, Transaction,
 };
 use ruint::aliases::U256;
 use std::collections::BTreeMap;
@@ -41,24 +42,42 @@ fn signed_min_fee(sender: &KeyMaterial, to: Address, amount: u64, nonce: u64) ->
     Transaction::new_signed(sender, to, amount, fee, nonce)
 }
 
-fn state_with(entries: &[(Address, u64, u64)]) -> BTreeMap<Address, AccountState> {
-    entries
-        .iter()
-        .map(|(a, balance, nonce)| {
-            (
-                *a,
-                AccountState {
-                    balance: *balance,
-                    nonce: *nonce,
-                },
-            )
-        })
-        .collect()
+fn state_with(
+    entries: &[(Address, u64, u64)],
+) -> (BTreeMap<Address, AccountState>, InMemorySmtStore) {
+    let mut map = BTreeMap::new();
+    let mut smt_store = InMemorySmtStore::new();
+    {
+        let mut smt = buscoin_core::smt::SparseMerkleTree::new(&mut smt_store);
+        for (a, balance, nonce) in entries {
+            let st = AccountState {
+                balance: *balance,
+                nonce: *nonce,
+            };
+            if !st.is_empty() {
+                smt.update(*a, Some(st.clone())).unwrap();
+                map.insert(*a, st);
+            }
+        }
+    }
+    (map, smt_store)
+}
+
+fn apply_modified(
+    map: &mut BTreeMap<Address, AccountState>,
+    modified: &BTreeMap<Address, AccountState>,
+) {
+    for (addr, acct) in modified {
+        if acct.is_empty() {
+            map.remove(addr);
+        } else {
+            map.insert(*addr, acct.clone());
+        }
+    }
 }
 
 #[test]
 fn u236_supply_decay_math_and_cap() {
-    // Block 0 reward is 23_420_000_000_000 / 3_404_760 = 6_878_605 stops.
     assert_eq!(block_reward(0), 6_878_605);
     assert_eq!(block_reward(MAX_SUPPLY_STOPS), 0);
     assert_eq!(block_reward(MAX_SUPPLY_STOPS + 123_456), 0);
@@ -70,8 +89,7 @@ fn u236_supply_decay_math_and_cap() {
         assert!(emitted <= MAX_SUPPLY_STOPS);
     }
 
-    // After one U-236 half-life (2,360,000 blocks), emitted supply must be within 0.01% of 50%.
-    let half_supply = MAX_SUPPLY_STOPS / 2; // 11,710,000 BUS
+    let half_supply = MAX_SUPPLY_STOPS / 2;
     let diff = emitted.abs_diff(half_supply);
     assert!(
         diff * 10_000 < half_supply,
@@ -85,11 +103,9 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
     let vault_sender = vault_key(2);
     let recipient = standard_key(3).address();
 
-    // 1. StandardHybrid passes when both Ed25519 and ML-DSA-65 are valid.
     let std_tx = signed_min_fee(&std_sender, recipient, 5 * STOPS_PER_BUS, 0);
     assert!(std_tx.verify_signature());
 
-    // Flip 1 bit in Ed25519 signature -> FAILS.
     let mut bad_ed = std_tx.clone();
     if let SignatureBundle::StandardHybrid {
         ref mut ed25519, ..
@@ -99,7 +115,6 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
     }
     assert!(!bad_ed.verify_signature());
 
-    // Flip 1 bit in ML-DSA-65 signature -> FAILS.
     let mut bad_ml = std_tx.clone();
     if let SignatureBundle::StandardHybrid {
         ref mut mldsa65, ..
@@ -109,11 +124,9 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
     }
     assert!(!bad_ml.verify_signature());
 
-    // 2. VaultDualPq passes when both ML-DSA-65 and SLH-DSA-SHAKE-128s are valid.
     let vault_tx = signed_min_fee(&vault_sender, recipient, 5 * STOPS_PER_BUS, 0);
     assert!(vault_tx.verify_signature());
 
-    // Flip 1 bit in ML-DSA-65 signature -> FAILS.
     let mut bad_v_ml = vault_tx.clone();
     if let SignatureBundle::VaultDualPq {
         ref mut mldsa65, ..
@@ -123,7 +136,6 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
     }
     assert!(!bad_v_ml.verify_signature());
 
-    // Flip 1 bit in SLH-DSA-SHAKE-128s signature -> FAILS.
     let mut bad_v_slh = vault_tx.clone();
     if let SignatureBundle::VaultDualPq {
         ref mut slhdsa_shake128s,
@@ -134,14 +146,12 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
     }
     assert!(!bad_v_slh.verify_signature());
 
-    // 3. Public-key substitution attack fails (derive_address(&wrong_pk) != tx.from).
     let attacker = standard_key(9);
     let mut subst = signed_min_fee(&attacker, recipient, 5 * STOPS_PER_BUS, 0);
     subst.from = std_sender.address();
     assert_ne!(derive_address(&subst.public_key), subst.from);
     assert!(!subst.verify_signature());
 
-    // 4. Wrong length PublicKeyBundle rejected cleanly.
     let mut bad_len = std_tx.clone();
     if let PublicKeyBundle::StandardHybrid {
         ref mut mldsa65, ..
@@ -162,11 +172,11 @@ fn wrong_chain_id_and_below_min_fee_rate_rejected() {
     mutated.chain_id = CHAIN_ID ^ 0xFF;
     assert!(!mutated.verify_signature());
 
-    let state = state_with(&[(alice.address(), 10 * STOPS_PER_BUS, 0)]);
-    let err = execute_block_txs(&state, 0, miner.address(), &[mutated]).unwrap_err();
+    let (state, mut smt_store) = state_with(&[(alice.address(), 10 * STOPS_PER_BUS, 0)]);
+    let err =
+        execute_block_txs(&state, &mut smt_store, 0, miner.address(), &[mutated]).unwrap_err();
     assert!(matches!(err, ConsensusError::InvalidSignature));
 
-    // Block structure rejects tx with fee < encoded_size * MIN_FEE_PER_BYTE.
     let low_fee_tx = Transaction::new_signed(&alice, bob.address(), STOPS_PER_BUS, 100, 0);
     let tx_root = compute_tx_root(std::slice::from_ref(&low_fee_tx));
     let header = mine_header(BlockHeader::new_template(
@@ -191,11 +201,17 @@ fn nonce_replay_rejected_within_and_across_blocks() {
     let alice = standard_key(7);
     let bob = standard_key(8);
     let miner = standard_key(9);
-    let state = state_with(&[(alice.address(), 10 * STOPS_PER_BUS, 0)]);
+    let (mut state, mut smt_store) = state_with(&[(alice.address(), 10 * STOPS_PER_BUS, 0)]);
 
     let tx0 = signed_min_fee(&alice, bob.address(), STOPS_PER_BUS, 0);
-    let err =
-        execute_block_txs(&state, 0, miner.address(), &[tx0.clone(), tx0.clone()]).unwrap_err();
+    let err = execute_block_txs(
+        &state,
+        &mut smt_store.clone(),
+        0,
+        miner.address(),
+        &[tx0.clone(), tx0.clone()],
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         ConsensusError::BadNonce {
@@ -204,9 +220,18 @@ fn nonce_replay_rejected_within_and_across_blocks() {
         }
     ));
 
-    let (next_state, _, _, reward0) =
-        execute_block_txs(&state, 0, miner.address(), std::slice::from_ref(&tx0)).unwrap();
-    let err2 = execute_block_txs(&next_state, reward0, miner.address(), &[tx0]).unwrap_err();
+    let tr0 = execute_block_txs(
+        &state,
+        &mut smt_store,
+        0,
+        miner.address(),
+        std::slice::from_ref(&tx0),
+    )
+    .unwrap();
+    apply_modified(&mut state, &tr0.modified_accounts);
+
+    let err2 =
+        execute_block_txs(&state, &mut smt_store, tr0.reward, miner.address(), &[tx0]).unwrap_err();
     assert!(matches!(
         err2,
         ConsensusError::BadNonce {
@@ -221,23 +246,31 @@ fn self_transfer_preserves_supply_and_updates_nonce() {
     let alice = standard_key(10);
     let miner = standard_key(11);
     let initial = 5 * STOPS_PER_BUS;
-    let state = state_with(&[(alice.address(), initial, 0)]);
+    let (mut state, mut smt_store) = state_with(&[(alice.address(), initial, 0)]);
 
     let tx = signed_min_fee(&alice, alice.address(), 2 * STOPS_PER_BUS, 0);
     let fee = tx.fee;
-    let (next, undo, root, reward) =
-        execute_block_txs(&state, 0, miner.address(), std::slice::from_ref(&tx)).unwrap();
+    let tr = execute_block_txs(
+        &state,
+        &mut smt_store,
+        0,
+        miner.address(),
+        std::slice::from_ref(&tx),
+    )
+    .unwrap();
+    apply_modified(&mut state, &tr.modified_accounts);
 
-    assert_eq!(next[&alice.address()].balance, initial - fee);
-    assert_eq!(next[&alice.address()].nonce, 1);
-    assert_eq!(next[&miner.address()].balance, reward + fee);
+    assert_eq!(state[&alice.address()].balance, initial - fee);
+    assert_eq!(state[&alice.address()].nonce, 1);
+    assert_eq!(state[&miner.address()].balance, tr.reward + fee);
     assert_eq!(
-        next.values().map(|a| a.balance).sum::<u64>(),
-        initial + reward
+        state.values().map(|a| a.balance).sum::<u64>(),
+        initial + tr.reward
     );
-    assert_eq!(root, compute_state_root(&next));
+    assert_eq!(tr.state_root, compute_smt_root(&state).unwrap());
 
-    let alice_undos: Vec<_> = undo
+    let alice_undos: Vec<_> = tr
+        .undo_log
         .entries
         .iter()
         .filter(|(a, _)| *a == alice.address())
@@ -303,7 +336,7 @@ fn domain_separated_merkle_and_state_roots_differ() {
     assert_ne!(compute_tx_root(std::slice::from_ref(&tx)), tx.tx_id());
 
     let empty_state = BTreeMap::new();
-    assert_ne!(compute_state_root(&empty_state), compute_tx_root(&[]));
+    assert_eq!(compute_smt_root(&empty_state).unwrap(), EMPTY_HASH);
 }
 
 #[test]
@@ -312,31 +345,27 @@ fn bounded_bincode_rejects_oom_trailing_bytes_and_mutated_inputs() {
     let bob = standard_key(15);
     let tx = signed_min_fee(&alice, bob.address(), STOPS_PER_BUS, 0);
 
-    // 1. Exact layout match with bincode::serialize.
     let encoded = bincode::serialize(&tx).unwrap();
     let decoded = decode_tx_bounded(&encoded).unwrap();
     assert_eq!(decoded, tx);
     assert!(decoded.verify_signature());
 
-    // 2. Trailing byte payload rejected.
     let mut with_trailing = encoded.clone();
     with_trailing.push(0x42);
     assert!(decode_tx_bounded(&with_trailing).is_err());
 
-    // 3. Crafted OOM payload: tiny buffer declaring u64::MAX length vector.
     let mut oom_payload = Vec::new();
     oom_payload.extend_from_slice(&CHAIN_ID.to_le_bytes());
-    oom_payload.extend_from_slice(&[0u8; 32]); // from
-    oom_payload.extend_from_slice(&[0u8; 32]); // to
-    oom_payload.extend_from_slice(&1u64.to_le_bytes()); // amount
-    oom_payload.extend_from_slice(&1u64.to_le_bytes()); // fee
-    oom_payload.extend_from_slice(&0u64.to_le_bytes()); // nonce
-    oom_payload.extend_from_slice(&0u32.to_le_bytes()); // StandardHybrid variant
-    oom_payload.extend_from_slice(&[0u8; 32]); // ed25519 pk
-    oom_payload.extend_from_slice(&u64::MAX.to_le_bytes()); // malicious Vec len!
+    oom_payload.extend_from_slice(&[0u8; 32]);
+    oom_payload.extend_from_slice(&[0u8; 32]);
+    oom_payload.extend_from_slice(&1u64.to_le_bytes());
+    oom_payload.extend_from_slice(&1u64.to_le_bytes());
+    oom_payload.extend_from_slice(&0u64.to_le_bytes());
+    oom_payload.extend_from_slice(&0u32.to_le_bytes());
+    oom_payload.extend_from_slice(&[0u8; 32]);
+    oom_payload.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(decode_tx_bounded(&oom_payload).is_err());
 
-    // Same for Block: tiny buffer with u64::MAX tx vec length.
     let header = BlockHeader::new_template(
         1,
         1_766_400_060,
@@ -350,7 +379,6 @@ fn bounded_bincode_rejects_oom_trailing_bytes_and_mutated_inputs() {
     oom_block.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(decode_block_bounded(&oom_block).is_err());
 
-    // 4. Deterministic 500-iteration mutation fuzzing against tx & block decoders/verifiers.
     let valid_block = Block {
         header: mine_header(BlockHeader::new_template(
             1,

@@ -3,7 +3,9 @@ use buscoin_core::address::{
     decode_address, format_bus_amount, parse_address_flexible, parse_bus_amount,
 };
 use buscoin_core::params::MIN_FEE_PER_BYTE;
-use buscoin_core::types::Transaction;
+use buscoin_core::pow::meets_target;
+use buscoin_core::smt::{verify_smt_proof, SmtProof};
+use buscoin_core::types::{AccountState, BlockHeader, Hash, Transaction};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -33,6 +35,12 @@ enum Command {
     /// Query account balance and nonces (accepts bus1... address, hex, or keystore path).
     Balance {
         target: String,
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Fetch and locally verify a cryptographic SMT inclusion/non-inclusion proof against header PoW + state_root.
+    VerifyProof {
+        address: String,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
     },
@@ -98,8 +106,58 @@ struct TxAcceptResp {
 }
 
 #[derive(Deserialize)]
+struct HeaderResp {
+    version: u32,
+    height: u64,
+    timestamp: u64,
+    prev_hash: String,
+    tx_root: String,
+    state_root: String,
+    miner: String,
+    target: String,
+    nonce: u64,
+}
+
+#[derive(Deserialize)]
+struct AccountStateResp {
+    balance: u64,
+    nonce: u64,
+}
+
+#[derive(Deserialize)]
+struct ProofLeafResp {
+    address: String,
+    balance: u64,
+    nonce: u64,
+}
+
+#[derive(Deserialize)]
+struct SmtProofResp {
+    siblings: Vec<String>,
+    leaf: Option<ProofLeafResp>,
+}
+
+#[derive(Deserialize)]
+struct ProofBundleResp {
+    height: u64,
+    block_hash: String,
+    header: HeaderResp,
+    address: String,
+    account: Option<AccountStateResp>,
+    proof: SmtProofResp,
+}
+
+#[derive(Deserialize)]
 struct ErrorResp {
     error: String,
+}
+
+fn decode_hash32(hex_str: &str) -> Result<Hash, Box<dyn std::error::Error>> {
+    let raw = hex::decode(hex_str.trim())?;
+    let arr: Hash = raw
+        .try_into()
+        .map_err(|_| "expected 32-byte hex digest".to_string())?;
+    Ok(arr)
 }
 
 fn trim_rpc(url: &str) -> &str {
@@ -170,6 +228,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format_bus_amount(resp.pending_outgoing_total),
                 resp.pending_outgoing_total
             );
+        }
+        Command::VerifyProof { address, rpc } => {
+            let addr_str = if parse_address_flexible(&address).is_ok() {
+                address
+            } else {
+                Keystore::load(&address)?.address
+            };
+            let target_addr = parse_address_flexible(&addr_str)?;
+            let url = format!("{}/v1/proof/{}", trim_rpc(&rpc), addr_str);
+            let resp: ProofBundleResp = client.get(&url).send()?.error_for_status()?.json()?;
+
+            let expected_hash = decode_hash32(&resp.block_hash)?;
+            let header = BlockHeader {
+                version: resp.header.version,
+                height: resp.header.height,
+                timestamp: resp.header.timestamp,
+                prev_hash: decode_hash32(&resp.header.prev_hash)?,
+                tx_root: decode_hash32(&resp.header.tx_root)?,
+                state_root: decode_hash32(&resp.header.state_root)?,
+                miner: parse_address_flexible(&resp.header.miner)?,
+                target: decode_hash32(&resp.header.target)?,
+                nonce: resp.header.nonce,
+            };
+
+            let computed_hash = header.hash();
+            if computed_hash != expected_hash {
+                return Err("header hash mismatch".into());
+            }
+            if !meets_target(&computed_hash, &header.target) {
+                return Err("header PoW target check failed".into());
+            }
+            if header.height != resp.height {
+                return Err("header height mismatch".into());
+            }
+
+            let account = resp.account.map(|a| AccountState {
+                balance: a.balance,
+                nonce: a.nonce,
+            });
+            let mut siblings = Vec::with_capacity(resp.proof.siblings.len());
+            for s in &resp.proof.siblings {
+                siblings.push(decode_hash32(s)?);
+            }
+            let leaf = match resp.proof.leaf {
+                Some(l) => Some((
+                    parse_address_flexible(&l.address)?,
+                    AccountState {
+                        balance: l.balance,
+                        nonce: l.nonce,
+                    },
+                )),
+                None => None,
+            };
+            let proof = SmtProof { siblings, leaf };
+            if !verify_smt_proof(&header.state_root, &target_addr, account.as_ref(), &proof) {
+                return Err("SMT proof verification FAILED".into());
+            }
+
+            let status_label = if account.is_some() {
+                "VERIFIED (inclusion)"
+            } else {
+                "VERIFIED (non-inclusion)"
+            };
+            let (bal, nonce) = account.as_ref().map_or((0, 0), |a| (a.balance, a.nonce));
+            println!("status:      {status_label}");
+            println!("address:     {}", resp.address);
+            println!("height:      {}", resp.height);
+            println!("block_hash:  {}", resp.block_hash);
+            println!("state_root:  {}", hex::encode(header.state_root));
+            println!("balance:     {} ({bal} stops)", format_bus_amount(bal));
+            println!("nonce:       {nonce}");
+            println!("proof_depth: {}", proof.siblings.len());
         }
         Command::Send {
             key,

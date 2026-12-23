@@ -1,18 +1,22 @@
 use buscoin_core::consensus::{
-    execute_block_txs, validate_block_structure, ConsensusError, UndoLog,
+    execute_block_txs, genesis_block_with_miner, validate_block_structure, AccountLookup,
+    ConsensusError, UndoLog,
 };
 use buscoin_core::params::{
-    block_reward, GENESIS_MINER, GENESIS_TIMESTAMP, LWMA_WINDOW, MAX_FUTURE_DRIFT_SECS,
-    MAX_TARGET_BYTES, MTP_WINDOW,
+    block_reward, GENESIS_MINER, LWMA_WINDOW, MAX_FUTURE_DRIFT_SECS, MTP_WINDOW,
 };
-use buscoin_core::pow::{block_work, lwma_next_target, median_time_past, mine_header};
+use buscoin_core::pow::{block_work, lwma_next_target, median_time_past};
+use buscoin_core::smt::{
+    compute_smt_root, OverlaySmtStore, SmtError, SmtNode, SmtNodeKey, SmtProof, SmtReadStore,
+    SparseMerkleTree,
+};
 use buscoin_core::types::{
     compute_tx_root, AccountState, Address, Block, BlockHeader, Hash, Transaction,
 };
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Database, ReadableTable, Table, TableDefinition, WriteTransaction};
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use thiserror::Error;
 
@@ -20,6 +24,7 @@ const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks");
 const BLOCK_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("block_meta");
 const CANONICAL: TableDefinition<u64, &[u8]> = TableDefinition::new("canonical");
 const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
+const SMT_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("smt_nodes");
 const UNDO_LOGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("undo_logs");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
@@ -31,6 +36,15 @@ pub struct BlockMeta {
     pub prev_hash: Hash,
     pub cumulative_work: [u8; 32], // Big-endian U256
     pub emitted_supply: u64,       // Total minted stops up to and including this block
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountProofBundle {
+    pub height: u64,
+    pub block_hash: Hash,
+    pub header: BlockHeader,
+    pub account: Option<AccountState>,
+    pub proof: SmtProof,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +87,8 @@ pub enum StorageError {
     Codec(#[from] bincode::Error),
     #[error("consensus error: {0}")]
     Consensus(#[from] ConsensusError),
+    #[error("SMT error: {0}")]
+    Smt(#[from] SmtError),
     #[error("unknown parent block")]
     UnknownParent,
     #[error("chain is not initialized with genesis")]
@@ -100,6 +116,72 @@ impl_boxed_from!(
     redb::CommitError => Commit,
 );
 
+struct TableAccountLookup<'a, T>(&'a T);
+
+impl<T: ReadableTable<&'static [u8], &'static [u8]>> AccountLookup for TableAccountLookup<'_, T> {
+    fn get_account(&self, addr: &Address) -> Result<Option<AccountState>, ConsensusError> {
+        let raw = self
+            .0
+            .get(addr.as_slice())
+            .map_err(|e| ConsensusError::AccountLookup(e.to_string()))?;
+        match raw {
+            Some(v) => {
+                let acct: AccountState = bincode::deserialize(v.value())
+                    .map_err(|e| ConsensusError::AccountLookup(e.to_string()))?;
+                Ok(Some(acct))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+struct OverlayAccountLookup<'a, A: AccountLookup> {
+    backing: &'a A,
+    overlay: HashMap<Address, Option<AccountState>>,
+}
+
+impl<'a, A: AccountLookup> OverlayAccountLookup<'a, A> {
+    fn new(backing: &'a A) -> Self {
+        Self {
+            backing,
+            overlay: HashMap::new(),
+        }
+    }
+
+    fn set(&mut self, addr: Address, state: Option<AccountState>) {
+        self.overlay.insert(addr, state.filter(|s| !s.is_empty()));
+    }
+}
+
+impl<A: AccountLookup> AccountLookup for OverlayAccountLookup<'_, A> {
+    fn get_account(&self, addr: &Address) -> Result<Option<AccountState>, ConsensusError> {
+        if let Some(entry) = self.overlay.get(addr) {
+            return Ok(entry.clone());
+        }
+        self.backing.get_account(addr)
+    }
+}
+
+struct TableSmtRead<'a, T>(&'a T);
+
+impl<T: ReadableTable<&'static [u8], &'static [u8]>> SmtReadStore for TableSmtRead<'_, T> {
+    fn get_node(&self, key: &SmtNodeKey) -> Result<Option<SmtNode>, SmtError> {
+        let raw_key = key.to_bytes();
+        let raw = self
+            .0
+            .get(raw_key.as_slice())
+            .map_err(|e| SmtError::Store(e.to_string()))?;
+        match raw {
+            Some(v) => {
+                let node: SmtNode =
+                    bincode::deserialize(v.value()).map_err(|e| SmtError::Store(e.to_string()))?;
+                Ok(Some(node))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
 pub struct ChainStore {
     db: Database,
 }
@@ -113,6 +195,7 @@ impl ChainStore {
             let _ = wtx.open_table(BLOCK_META)?;
             let _ = wtx.open_table(CANONICAL)?;
             let _ = wtx.open_table(ACCOUNTS)?;
+            let _ = wtx.open_table(SMT_NODES)?;
             let _ = wtx.open_table(UNDO_LOGS)?;
             let _ = wtx.open_table(META)?;
         }
@@ -131,46 +214,47 @@ impl ChainStore {
             return Ok(tip);
         }
 
-        let empty = BTreeMap::new();
-        let (next_state, undo, state_root, reward) =
-            execute_block_txs(&empty, 0, genesis_miner, &[])?;
-        let header = mine_header(BlockHeader::new_template(
-            0,
-            GENESIS_TIMESTAMP,
-            [0u8; 32],
-            compute_tx_root(&[]),
-            state_root,
-            genesis_miner,
-            MAX_TARGET_BYTES,
-        ));
-        let genesis = Block {
-            header,
-            transactions: vec![],
-        };
+        let (genesis, _) = genesis_block_with_miner(genesis_miner);
         let hash = genesis.hash();
         let work = block_work(&genesis.header.target).to_be_bytes::<32>();
-        let meta = BlockMeta {
-            height: 0,
-            prev_hash: [0u8; 32],
-            cumulative_work: work,
-            emitted_supply: reward,
-        };
 
         let wtx = self.db.begin_write()?;
         {
-            wtx.open_table(BLOCKS)?
-                .insert(hash.as_slice(), bincode::serialize(&genesis)?.as_slice())?;
-            wtx.open_table(BLOCK_META)?
-                .insert(hash.as_slice(), bincode::serialize(&meta)?.as_slice())?;
-            wtx.open_table(CANONICAL)?.insert(0u64, hash.as_slice())?;
-            wtx.open_table(UNDO_LOGS)?
-                .insert(hash.as_slice(), bincode::serialize(&undo)?.as_slice())?;
-            let mut accts = wtx.open_table(ACCOUNTS)?;
-            for (addr, acct) in &next_state {
-                accts.insert(addr.as_slice(), bincode::serialize(acct)?.as_slice())?;
-            }
-            wtx.open_table(META)?
-                .insert(KEY_CHAIN_TIP, hash.as_slice())?;
+            let empty_accts: BTreeMap<Address, AccountState> = BTreeMap::new();
+            let mut smt_tbl = wtx.open_table(SMT_NODES)?;
+            let smt_changes = {
+                let smt_reader = TableSmtRead(&smt_tbl);
+                let mut overlay = OverlaySmtStore::new(&smt_reader);
+                let transition =
+                    execute_block_txs(&empty_accts, &mut overlay, 0, genesis_miner, &[])?;
+                if transition.state_root != genesis.header.state_root {
+                    return Err(ConsensusError::BadStateRoot.into());
+                }
+
+                let mut accts = wtx.open_table(ACCOUNTS)?;
+                write_account_updates(&mut accts, &transition.modified_accounts)?;
+                wtx.open_table(UNDO_LOGS)?.insert(
+                    hash.as_slice(),
+                    bincode::serialize(&transition.undo_log)?.as_slice(),
+                )?;
+
+                let meta = BlockMeta {
+                    height: 0,
+                    prev_hash: [0u8; 32],
+                    cumulative_work: work,
+                    emitted_supply: transition.reward,
+                };
+                wtx.open_table(BLOCKS)?
+                    .insert(hash.as_slice(), bincode::serialize(&genesis)?.as_slice())?;
+                wtx.open_table(BLOCK_META)?
+                    .insert(hash.as_slice(), bincode::serialize(&meta)?.as_slice())?;
+                wtx.open_table(CANONICAL)?.insert(0u64, hash.as_slice())?;
+                wtx.open_table(META)?
+                    .insert(KEY_CHAIN_TIP, hash.as_slice())?;
+
+                overlay.into_changes()
+            };
+            flush_smt_changes(&mut smt_tbl, smt_changes)?;
         }
         wtx.commit()?;
         Ok(hash)
@@ -261,7 +345,6 @@ impl ChainStore {
             height = height.saturating_sub(step);
         }
 
-        // Ensure genesis is always present as the final entry.
         if let Some(genesis_raw) = canonical.get(0u64)? {
             let genesis = to_hash(genesis_raw.value());
             if locator.last().copied() != Some(genesis) {
@@ -367,18 +450,106 @@ impl ChainStore {
         Ok(map)
     }
 
-    /// Builds a valid block template on top of any parent (defaults to current tip).
+    /// Reads `(tip_height, tip_hash, tip_header, account_state, smt_proof)` atomically
+    /// inside a single `redb` read transaction so the proof matches `header.state_root`.
+    pub fn get_account_proof(&self, addr: &Address) -> Result<AccountProofBundle, StorageError> {
+        let rtx = self.db.begin_read()?;
+        let meta_kv = rtx.open_table(META)?;
+        let tip_hash = to_hash(
+            meta_kv
+                .get(KEY_CHAIN_TIP)?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        );
+        let blocks_tbl = rtx.open_table(BLOCKS)?;
+        let tip_block: Block = bincode::deserialize(
+            blocks_tbl
+                .get(tip_hash.as_slice())?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        )?;
+        let accts_tbl = rtx.open_table(ACCOUNTS)?;
+        let account = match accts_tbl.get(addr.as_slice())? {
+            Some(v) => {
+                let a: AccountState = bincode::deserialize(v.value())?;
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(a)
+                }
+            }
+            None => None,
+        };
+        let smt_tbl = rtx.open_table(SMT_NODES)?;
+        let mut smt_reader = TableSmtRead(&smt_tbl);
+        let smt = SparseMerkleTree::from_reader(&mut smt_reader);
+        let proof = smt.prove(addr)?;
+
+        Ok(AccountProofBundle {
+            height: tip_block.header.height,
+            block_hash: tip_hash,
+            header: tip_block.header,
+            account,
+            proof,
+        })
+    }
+
+    /// Rebuilds an in-memory SMT from `ACCOUNTS` and asserts it matches `SMT_NODES` and tip `state_root`.
+    pub fn verify_smt_integrity(&self) -> Result<(), StorageError> {
+        let rtx = self.db.begin_read()?;
+        let meta_kv = rtx.open_table(META)?;
+        let tip_hash = to_hash(
+            meta_kv
+                .get(KEY_CHAIN_TIP)?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        );
+        let blocks_tbl = rtx.open_table(BLOCKS)?;
+        let tip_block: Block = bincode::deserialize(
+            blocks_tbl
+                .get(tip_hash.as_slice())?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        )?;
+
+        let accts_tbl = rtx.open_table(ACCOUNTS)?;
+        let mut accounts = BTreeMap::new();
+        for item in accts_tbl.iter()? {
+            let (k, v) = item?;
+            accounts.insert(to_hash(k.value()), bincode::deserialize(v.value())?);
+        }
+        let rebuilt_root = compute_smt_root(&accounts)?;
+
+        let smt_tbl = rtx.open_table(SMT_NODES)?;
+        let mut smt_reader = TableSmtRead(&smt_tbl);
+        let persisted_root = SparseMerkleTree::from_reader(&mut smt_reader).root()?;
+
+        if rebuilt_root != persisted_root || persisted_root != tip_block.header.state_root {
+            return Err(ConsensusError::BadStateRoot.into());
+        }
+        Ok(())
+    }
+
+    /// Builds a valid block template in $O(k \log N)$ on the canonical tip (using `OverlaySmtStore`)
+    /// or on any side-chain `parent_hash` (by rewinding/replaying an in-memory overlay from LCA).
     pub fn build_block_template(
         &self,
         parent_hash: Hash,
         miner: Address,
         timestamp: u64,
         txs: Vec<Transaction>,
-        base_state: &BTreeMap<Address, AccountState>,
     ) -> Result<Block, StorageError> {
         let rtx = self.db.begin_read()?;
         let blocks_tbl = rtx.open_table(BLOCKS)?;
         let meta_tbl = rtx.open_table(BLOCK_META)?;
+        let meta_kv = rtx.open_table(META)?;
+        let current_tip = to_hash(
+            meta_kv
+                .get(KEY_CHAIN_TIP)?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        );
+
         let parent: Block = bincode::deserialize(
             blocks_tbl
                 .get(parent_hash.as_slice())?
@@ -391,11 +562,122 @@ impl ChainStore {
                 .ok_or(StorageError::UnknownParent)?
                 .value(),
         )?;
+
         let ancestors = load_ancestor_headers(&blocks_tbl, parent_hash, LWMA_WINDOW + 1)?;
         let target = lwma_next_target(&ancestors);
         let next_height = parent.header.height + 1;
-        let (_, _, state_root, _) =
-            execute_block_txs(base_state, parent_meta.emitted_supply, miner, &txs)?;
+
+        let accts_tbl = rtx.open_table(ACCOUNTS)?;
+        let smt_tbl = rtx.open_table(SMT_NODES)?;
+        let acct_backing = TableAccountLookup(&accts_tbl);
+        let smt_backing = TableSmtRead(&smt_tbl);
+
+        let mut acct_overlay = OverlayAccountLookup::new(&acct_backing);
+        let mut smt_overlay = OverlaySmtStore::new(&smt_backing);
+
+        if parent_hash != current_tip {
+            // Rewind/replay overlay from canonical tip -> LCA -> parent_hash.
+            let undo_tbl = rtx.open_table(UNDO_LOGS)?;
+            let mut a = current_tip;
+            let mut b = parent_hash;
+            let mut ma: BlockMeta = bincode::deserialize(
+                meta_tbl
+                    .get(a.as_slice())?
+                    .ok_or(StorageError::NotInitialized)?
+                    .value(),
+            )?;
+            let mut mb = parent_meta.clone();
+
+            let mut to_revert = Vec::new();
+            let mut to_apply = Vec::new();
+
+            while ma.height > mb.height {
+                to_revert.push(a);
+                a = ma.prev_hash;
+                ma = bincode::deserialize(
+                    meta_tbl
+                        .get(a.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+            }
+            while mb.height > ma.height {
+                to_apply.push(b);
+                b = mb.prev_hash;
+                mb = bincode::deserialize(
+                    meta_tbl
+                        .get(b.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+            }
+            while a != b {
+                to_revert.push(a);
+                to_apply.push(b);
+                a = ma.prev_hash;
+                b = mb.prev_hash;
+                ma = bincode::deserialize(
+                    meta_tbl
+                        .get(a.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+                mb = bincode::deserialize(
+                    meta_tbl
+                        .get(b.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+            }
+
+            for h in &to_revert {
+                let undo: UndoLog = bincode::deserialize(
+                    undo_tbl
+                        .get(h.as_slice())?
+                        .ok_or(StorageError::NotInitialized)?
+                        .value(),
+                )?;
+                let mut smt = SparseMerkleTree::new(&mut smt_overlay);
+                for (addr, prev_state) in undo.entries {
+                    acct_overlay.set(addr, prev_state.clone());
+                    smt.update(addr, prev_state)?;
+                }
+            }
+
+            to_apply.reverse();
+            for h in &to_apply {
+                let blk: Block = bincode::deserialize(
+                    blocks_tbl
+                        .get(h.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+                let prev_m: BlockMeta = bincode::deserialize(
+                    meta_tbl
+                        .get(blk.header.prev_hash.as_slice())?
+                        .ok_or(StorageError::UnknownParent)?
+                        .value(),
+                )?;
+                let tr = execute_block_txs(
+                    &acct_overlay,
+                    &mut smt_overlay,
+                    prev_m.emitted_supply,
+                    blk.header.miner,
+                    &blk.transactions,
+                )?;
+                for (addr, st) in tr.modified_accounts {
+                    acct_overlay.set(addr, Some(st));
+                }
+            }
+        }
+
+        let transition = execute_block_txs(
+            &acct_overlay,
+            &mut smt_overlay,
+            parent_meta.emitted_supply,
+            miner,
+            &txs,
+        )?;
         let tx_root = compute_tx_root(&txs);
 
         Ok(Block {
@@ -404,7 +686,7 @@ impl ChainStore {
                 timestamp,
                 parent_hash,
                 tx_root,
-                state_root,
+                transition.state_root,
                 miner,
                 target,
             ),
@@ -489,7 +771,6 @@ impl ChainStore {
             )?;
             let tip_work = U256::from_be_bytes(tip_meta.cumulative_work);
 
-            // Store the header-verified block first (rolled back if state validation fails).
             blocks_tbl.insert(
                 block_hash.as_slice(),
                 bincode::serialize(&block)?.as_slice(),
@@ -540,24 +821,36 @@ fn apply_canonical_block(
     block: &Block,
     emitted_before: u64,
 ) -> Result<(), StorageError> {
-    let mut state = load_accounts_wtx(wtx)?;
-    let (next_state, undo, computed_root, _) = execute_block_txs(
-        &state,
-        emitted_before,
-        block.header.miner,
-        &block.transactions,
-    )?;
+    let mut accts_tbl = wtx.open_table(ACCOUNTS)?;
+    let mut smt_tbl = wtx.open_table(SMT_NODES)?;
 
-    if computed_root != block.header.state_root {
-        return Err(ConsensusError::BadStateRoot.into());
-    }
+    let (transition, smt_changes) = {
+        let acct_lookup = TableAccountLookup(&accts_tbl);
+        let smt_reader = TableSmtRead(&smt_tbl);
+        let mut smt_overlay = OverlaySmtStore::new(&smt_reader);
+        let tr = execute_block_txs(
+            &acct_lookup,
+            &mut smt_overlay,
+            emitted_before,
+            block.header.miner,
+            &block.transactions,
+        )?;
+        if tr.state_root != block.header.state_root {
+            return Err(ConsensusError::BadStateRoot.into());
+        }
+        (tr, smt_overlay.into_changes())
+    };
 
-    write_account_diff(wtx, &state, &next_state)?;
-    state.clear(); // Explicit drop intent
+    write_account_updates(&mut accts_tbl, &transition.modified_accounts)?;
+    flush_smt_changes(&mut smt_tbl, smt_changes)?;
+    drop(accts_tbl);
+    drop(smt_tbl);
 
     let hash = block.hash();
-    wtx.open_table(UNDO_LOGS)?
-        .insert(hash.as_slice(), bincode::serialize(&undo)?.as_slice())?;
+    wtx.open_table(UNDO_LOGS)?.insert(
+        hash.as_slice(),
+        bincode::serialize(&transition.undo_log)?.as_slice(),
+    )?;
     wtx.open_table(CANONICAL)?
         .insert(block.header.height, hash.as_slice())?;
     wtx.open_table(META)?
@@ -629,8 +922,6 @@ fn reorg_to(
     }
     drop(meta_tbl);
 
-    // Collect reverted transactions in chronological (oldest -> newest) block order
-    // so per-sender nonce chains can be resurrected cleanly by the mempool.
     let mut reverted_txs = Vec::new();
     for (hash, _) in to_revert.iter().rev() {
         let block: Block = {
@@ -646,7 +937,7 @@ fn reorg_to(
         reverted_txs.extend(block.transactions);
     }
 
-    // 1. Roll back old branch down to LCA using undo logs.
+    // 1. Roll back old branch down to LCA using undo logs (updating ACCOUNTS and SMT_NODES).
     for (hash, height) in &to_revert {
         let undo: UndoLog = {
             let tbl = wtx.open_table(UNDO_LOGS)?;
@@ -658,18 +949,30 @@ fn reorg_to(
             drop(tbl);
             val
         };
+
         let mut accts = wtx.open_table(ACCOUNTS)?;
-        for (addr, prev_state) in undo.entries {
-            match prev_state {
-                Some(s) => {
-                    accts.insert(addr.as_slice(), bincode::serialize(&s)?.as_slice())?;
+        let mut smt_tbl = wtx.open_table(SMT_NODES)?;
+        let smt_changes = {
+            let smt_reader = TableSmtRead(&smt_tbl);
+            let mut smt_overlay = OverlaySmtStore::new(&smt_reader);
+            let mut smt = SparseMerkleTree::new(&mut smt_overlay);
+
+            for (addr, prev_state) in undo.entries {
+                match &prev_state {
+                    Some(s) if !s.is_empty() => {
+                        accts.insert(addr.as_slice(), bincode::serialize(s)?.as_slice())?;
+                    }
+                    _ => {
+                        accts.remove(addr.as_slice())?;
+                    }
                 }
-                None => {
-                    accts.remove(addr.as_slice())?;
-                }
+                smt.update(addr, prev_state)?;
             }
-        }
+            smt_overlay.into_changes()
+        };
+        flush_smt_changes(&mut smt_tbl, smt_changes)?;
         drop(accts);
+        drop(smt_tbl);
         wtx.open_table(CANONICAL)?.remove(*height)?;
     }
 
@@ -729,36 +1032,37 @@ fn load_ancestor_headers<T: ReadableTable<&'static [u8], &'static [u8]>>(
         }
         cursor = prev;
     }
-    headers.reverse(); // oldest -> newest
+    headers.reverse();
     Ok(headers)
 }
 
-fn load_accounts_wtx(
-    wtx: &WriteTransaction,
-) -> Result<BTreeMap<Address, AccountState>, StorageError> {
-    let tbl = wtx.open_table(ACCOUNTS)?;
-    let mut map = BTreeMap::new();
-    for item in tbl.iter()? {
-        let (k, v) = item?;
-        map.insert(to_hash(k.value()), bincode::deserialize(v.value())?);
-    }
-    Ok(map)
-}
-
-fn write_account_diff(
-    wtx: &WriteTransaction,
-    old: &BTreeMap<Address, AccountState>,
-    new: &BTreeMap<Address, AccountState>,
+fn write_account_updates(
+    tbl: &mut Table<&'static [u8], &'static [u8]>,
+    updates: &BTreeMap<Address, AccountState>,
 ) -> Result<(), StorageError> {
-    let mut tbl = wtx.open_table(ACCOUNTS)?;
-    for addr in old.keys() {
-        if !new.contains_key(addr) {
+    for (addr, acct) in updates {
+        if acct.is_empty() {
             tbl.remove(addr.as_slice())?;
+        } else {
+            tbl.insert(addr.as_slice(), bincode::serialize(acct)?.as_slice())?;
         }
     }
-    for (addr, acct) in new {
-        if old.get(addr) != Some(acct) {
-            tbl.insert(addr.as_slice(), bincode::serialize(acct)?.as_slice())?;
+    Ok(())
+}
+
+fn flush_smt_changes(
+    tbl: &mut Table<&'static [u8], &'static [u8]>,
+    changes: HashMap<SmtNodeKey, Option<SmtNode>>,
+) -> Result<(), StorageError> {
+    for (key, opt_node) in changes {
+        let raw_key = key.to_bytes();
+        match opt_node {
+            Some(node) => {
+                tbl.insert(raw_key.as_slice(), bincode::serialize(&node)?.as_slice())?;
+            }
+            None => {
+                tbl.remove(raw_key.as_slice())?;
+            }
         }
     }
     Ok(())

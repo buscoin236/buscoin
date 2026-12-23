@@ -7,9 +7,9 @@ use buscoin_core::params::{
     STOPS_PER_BUS, TARGET_BLOCK_TIME_SECS,
 };
 use buscoin_core::pow::mine_header;
-use buscoin_core::types::{AccountState, Address, Block, BlockHeader, Transaction};
+use buscoin_core::smt::InMemorySmtStore;
+use buscoin_core::types::{Address, Block, BlockHeader, Transaction};
 use buscoin_storage::{ChainStore, SubmitOutcome};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ impl TempDb {
         let seq = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path =
-            std::env::temp_dir().join(format!("buscoin_m5_{label}_{pid}_{nanos}_{seq}.redb"));
+            std::env::temp_dir().join(format!("buscoin_m6b_{label}_{pid}_{nanos}_{seq}.redb"));
         Self { path }
     }
 }
@@ -67,10 +67,9 @@ fn build_and_mine(
     miner: Address,
     timestamp: u64,
     txs: Vec<Transaction>,
-    base_state: &BTreeMap<Address, AccountState>,
 ) -> Block {
     let mut blk = store
-        .build_block_template(parent_hash, miner, timestamp, txs, base_state)
+        .build_block_template(parent_hash, miner, timestamp, txs)
         .expect("template should build");
     blk.header = mine_header(blk.header);
     blk
@@ -90,17 +89,14 @@ fn nonce_safe_byte_weighted_fee_scheduling() {
     let mut prev = genesis;
     let mut ts = GENESIS_TIMESTAMP;
 
-    // Mine 3 blocks to give miner enough stops (~20.6 BUS) to fund Alice, Bob, and Vault.
     for _ in 0..3 {
         ts += TARGET_BLOCK_TIME_SECS;
-        let s = store.snapshot_accounts().unwrap();
-        let blk = build_and_mine(&store, prev, miner.address(), ts, vec![], &s);
+        let blk = build_and_mine(&store, prev, miner.address(), ts, vec![]);
         prev = blk.hash();
         store.submit_block(blk, ts).unwrap();
     }
 
     ts += TARGET_BLOCK_TIME_SECS;
-    let s3 = store.snapshot_accounts().unwrap();
     let fund_alice = min_fee(&miner, alice.address(), 5 * STOPS_PER_BUS, 0);
     let fund_bob = min_fee(&miner, bob.address(), 5 * STOPS_PER_BUS, 1);
     let fund_vault = min_fee(&miner, vault.address(), 5 * STOPS_PER_BUS, 2);
@@ -110,16 +106,11 @@ fn nonce_safe_byte_weighted_fee_scheduling() {
         miner.address(),
         ts,
         vec![fund_alice, fund_bob, fund_vault],
-        &s3,
     );
     store.submit_block(b4, ts).unwrap();
 
     let mut mempool = Mempool::new();
 
-    // 1. Byte-weighted comparison:
-    //    - StandardHybrid (bob, ~5.4 KB) pays 20 stops/byte -> ~108k stops total fee
-    //    - VaultDualPq (vault, ~13.2 KB) pays higher absolute fee (150k stops) but lower ~11.3 stops/byte!
-    //    Bob's tx MUST be selected BEFORE Vault's tx.
     let bob_0 = Transaction::new_signed(&bob, carol.address(), STOPS_PER_BUS, 0, 0);
     let bob_fee = (bob_0.encoded_size() as u64) * 20;
     let bob_0 = Transaction::new_signed(&bob, carol.address(), STOPS_PER_BUS, bob_fee, 0);
@@ -128,7 +119,6 @@ fn nonce_safe_byte_weighted_fee_scheduling() {
     assert!(vault_0.fee > bob_0.fee);
     assert!(vault_0.encoded_size() > bob_0.encoded_size() * 2);
 
-    // 2. Nonce safety: Alice submits nonce=0 (1 stop/byte) and nonce=1 (50 stops/byte).
     let alice_0 = min_fee(&alice, carol.address(), STOPS_PER_BUS, 0);
     let alice_1_fee = (alice_0.encoded_size() as u64) * 50;
     let alice_1 = Transaction::new_signed(&alice, carol.address(), STOPS_PER_BUS, alice_1_fee, 1);
@@ -140,7 +130,6 @@ fn nonce_safe_byte_weighted_fee_scheduling() {
 
     let selected = mempool.select_for_block(MAX_TXS_PER_BLOCK, &store);
     assert_eq!(selected.len(), 4);
-    // Expected order: Bob:0 (20/B) -> Vault:0 (~11.3/B) -> Alice:0 (1/B) -> Alice:1 (50/B unlocked).
     assert_eq!(selected[0].tx_id(), bob_0.tx_id());
     assert_eq!(selected[1].tx_id(), vault_0.tx_id());
     assert_eq!(selected[2].tx_id(), alice_0.tx_id());
@@ -148,7 +137,15 @@ fn nonce_safe_byte_weighted_fee_scheduling() {
 
     let (_, tip_meta) = store.tip_meta().unwrap();
     let s4 = store.snapshot_accounts().unwrap();
-    assert!(execute_block_txs(&s4, tip_meta.emitted_supply, miner.address(), &selected).is_ok());
+    let mut mem_smt = InMemorySmtStore::new();
+    assert!(execute_block_txs(
+        &s4,
+        &mut mem_smt,
+        tip_meta.emitted_supply,
+        miner.address(),
+        &selected,
+    )
+    .is_ok());
 }
 
 #[test]
@@ -166,23 +163,20 @@ fn rbf_cumulative_balance_and_eviction() {
 
     for _ in 0..3 {
         ts += TARGET_BLOCK_TIME_SECS;
-        let s = store.snapshot_accounts().unwrap();
-        let blk = build_and_mine(&store, prev, miner.address(), ts, vec![], &s);
+        let blk = build_and_mine(&store, prev, miner.address(), ts, vec![]);
         prev = blk.hash();
         store.submit_block(blk, ts).unwrap();
     }
 
     ts += TARGET_BLOCK_TIME_SECS;
-    let s3 = store.snapshot_accounts().unwrap();
     let f1 = min_fee(&miner, alice.address(), 5 * STOPS_PER_BUS, 0);
     let f2 = min_fee(&miner, bob.address(), 5 * STOPS_PER_BUS, 1);
     let f3 = min_fee(&miner, carol.address(), 5 * STOPS_PER_BUS, 2);
-    let b4 = build_and_mine(&store, prev, miner.address(), ts, vec![f1, f2, f3], &s3);
+    let b4 = build_and_mine(&store, prev, miner.address(), ts, vec![f1, f2, f3]);
     store.submit_block(b4, ts).unwrap();
 
     let mut mempool = Mempool::with_limits(2, MAX_MEMPOOL_BYTES, 64);
 
-    // Reject below MIN_FEE_PER_BYTE and nonce gap.
     let low_fee = Transaction::new_signed(&alice, bob.address(), STOPS_PER_BUS, 100, 0);
     assert!(matches!(
         mempool.insert(low_fee, &store),
@@ -197,11 +191,9 @@ fn rbf_cumulative_balance_and_eviction() {
         })
     ));
 
-    // Insert Alice nonce=0 (fee 20_000 > min_fee ~5_400).
     let a0 = Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 20_000, 0);
     let a0_id = mempool.insert(a0, &store).unwrap();
 
-    // RBF with < 10% bump fails.
     let a0_low_rbf = Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 21_999, 0);
     assert!(matches!(
         mempool.insert(a0_low_rbf, &store),
@@ -211,32 +203,27 @@ fn rbf_cumulative_balance_and_eviction() {
         })
     ));
 
-    // RBF with >= 10% bump succeeds.
     let a0_good_rbf = Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 22_000, 0);
     let a0_new_id = mempool.insert(a0_good_rbf, &store).unwrap();
     assert!(!mempool.contains(&a0_id));
     assert!(mempool.contains(&a0_new_id));
 
-    // Chained tx overspending cumulative balance fails.
     let a1_overspend = Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 10_000, 1);
     assert!(matches!(
         mempool.insert(a1_overspend, &store),
         Err(MempoolError::InsufficientBalance { .. })
     ));
 
-    // Fill mempool (limit=2) with Bob's lower fee-rate tx (10_000).
     let b0 = Transaction::new_signed(&bob, alice.address(), STOPS_PER_BUS, 10_000, 0);
     let b0_id = mempool.insert(b0, &store).unwrap();
     assert_eq!(mempool.len(), 2);
 
-    // Carol paying equal fee-rate (10_000) cannot evict Bob.
     let c0_tie = Transaction::new_signed(&carol, alice.address(), STOPS_PER_BUS, 10_000, 0);
     assert!(matches!(
         mempool.insert(c0_tie, &store),
         Err(MempoolError::MempoolFull)
     ));
 
-    // Carol paying strictly higher fee-rate (12_000) evicts Bob's tail tx.
     let c0_higher = Transaction::new_signed(&carol, alice.address(), STOPS_PER_BUS, 12_000, 0);
     let c0_id = mempool.insert(c0_higher, &store).unwrap();
     assert_eq!(mempool.len(), 2);
@@ -255,27 +242,22 @@ fn reorg_resurrection_requeues_and_mines_orphaned_tx() {
     let bob = std_key(23);
 
     let genesis = store.ensure_genesis(miner_a.address()).unwrap();
-    let s0 = store.snapshot_accounts().unwrap();
 
-    // Block 1 (common ancestor): fund Alice with 5 BUS.
     let t1 = GENESIS_TIMESTAMP + TARGET_BLOCK_TIME_SECS;
     let fund = min_fee(&miner_a, alice.address(), 5 * STOPS_PER_BUS, 0);
-    let blk1 = build_and_mine(&store, genesis, miner_a.address(), t1, vec![fund], &s0);
+    let blk1 = build_and_mine(&store, genesis, miner_a.address(), t1, vec![fund]);
     let h1 = blk1.hash();
     store.submit_block(blk1, t1).unwrap();
-    let s1 = store.snapshot_accounts().unwrap();
-    let (_, meta1) = store.tip_meta().unwrap();
 
     let mut mempool = Mempool::new();
     let alice_tx = min_fee(&alice, bob.address(), 2 * STOPS_PER_BUS, 0);
     let alice_tx_id = mempool.insert(alice_tx.clone(), &store).unwrap();
     assert!(mempool.contains(&alice_tx_id));
 
-    // Branch A #2 mines Alice's tx.
     let t2a = t1 + TARGET_BLOCK_TIME_SECS;
     let selected = mempool.select_for_block(MAX_TXS_PER_BLOCK, &store);
     assert_eq!(selected.len(), 1);
-    let blk_a2 = build_and_mine(&store, h1, miner_a.address(), t2a, selected, &s1);
+    let blk_a2 = build_and_mine(&store, h1, miner_a.address(), t2a, selected);
     let out_a2 = store.submit_block(blk_a2, t2a).unwrap();
     mempool.on_chain_update(&out_a2, &store);
     assert!(!mempool.contains(&alice_tx_id));
@@ -284,18 +266,14 @@ fn reorg_resurrection_requeues_and_mines_orphaned_tx() {
         2 * STOPS_PER_BUS
     );
 
-    // Branch B #2 & #3 reorg Branch A #2 out without Alice's tx.
     let t2b = t1 + TARGET_BLOCK_TIME_SECS + 1;
-    let (s_b2, _, _, r2b) =
-        execute_block_txs(&s1, meta1.emitted_supply, miner_b.address(), &[]).unwrap();
-    let blk_b2 = build_and_mine(&store, h1, miner_b.address(), t2b, vec![], &s1);
+    let blk_b2 = build_and_mine(&store, h1, miner_b.address(), t2b, vec![]);
     let h_b2 = blk_b2.hash();
     let out_b2 = store.submit_block(blk_b2, t2b).unwrap();
     assert!(matches!(out_b2, SubmitOutcome::StoredSideChain { .. }));
 
     let t3b = t2b + TARGET_BLOCK_TIME_SECS;
-    let _ = r2b;
-    let blk_b3 = build_and_mine(&store, h_b2, miner_b.address(), t3b, vec![], &s_b2);
+    let blk_b3 = build_and_mine(&store, h_b2, miner_b.address(), t3b, vec![]);
     let h_b3 = blk_b3.hash();
     let out_b3 = store.submit_block(blk_b3, t3b).unwrap();
     assert!(matches!(out_b3, SubmitOutcome::Reorged { .. }));
@@ -304,12 +282,10 @@ fn reorg_resurrection_requeues_and_mines_orphaned_tx() {
     mempool.on_chain_update(&out_b3, &store);
     assert!(mempool.contains(&alice_tx_id));
 
-    // Branch B #4 mines the resurrected tx.
-    let s_b3 = store.snapshot_accounts().unwrap();
     let t4b = t3b + TARGET_BLOCK_TIME_SECS;
     let txs_b4 = mempool.select_for_block(MAX_TXS_PER_BLOCK, &store);
     assert_eq!(txs_b4.len(), 1);
-    let blk_b4 = build_and_mine(&store, h_b3, miner_b.address(), t4b, txs_b4, &s_b3);
+    let blk_b4 = build_and_mine(&store, h_b3, miner_b.address(), t4b, txs_b4);
     let out_b4 = store.submit_block(blk_b4, t4b).unwrap();
     mempool.on_chain_update(&out_b4, &store);
 
@@ -326,6 +302,7 @@ fn reorg_resurrection_requeues_and_mines_orphaned_tx() {
         .map(|a| a.balance)
         .sum();
     assert_eq!(actual_supply, meta4.emitted_supply);
+    store.verify_smt_integrity().unwrap();
 }
 
 #[test]

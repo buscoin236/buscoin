@@ -373,3 +373,140 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
     node_b.shutdown().await;
     node_c.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_light_client_smt_proof_rpc_verification() {
+    use buscoin_core::address::{encode_address, parse_address_flexible};
+    use buscoin_core::crypto::{KeyMaterial, KeySeed};
+    use buscoin_core::pow::meets_target;
+    use buscoin_core::smt::{verify_smt_proof, SmtProof};
+    use buscoin_core::types::{AccountState, BlockHeader, Hash};
+
+    let db = TempPath::new("proof_rpc", "redb");
+    let alice = KeyMaterial::from_seed(KeySeed::StandardHybrid {
+        ed25519: [0x41; 32],
+        mldsa65: [0x42; 32],
+    });
+    let unfunded = KeyMaterial::from_seed(KeySeed::StandardHybrid {
+        ed25519: [0x43; 32],
+        mldsa65: [0x44; 32],
+    });
+
+    let node = spawn_node(db.path.clone(), alice.address()).await;
+    let rpc = spawn_rpc(
+        node.clone(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .await
+    .unwrap();
+
+    node.mine_one_block(alice.address()).await.unwrap();
+    let tip2 = node.mine_one_block(alice.address()).await.unwrap();
+
+    let client = reqwest::Client::new();
+    let alice_b32 = encode_address(&alice.address());
+    let unfunded_b32 = encode_address(&unfunded.address());
+
+    let decode_hex32 = |s: &str| -> Hash { hex::decode(s).unwrap().try_into().unwrap() };
+
+    // 1. Inclusion proof for funded Alice.
+    let p_alice: serde_json::Value = client
+        .get(format!("http://{rpc}/v1/proof/{alice_b32}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(p_alice["height"].as_u64().unwrap(), 2);
+    assert_eq!(p_alice["block_hash"].as_str().unwrap(), hex::encode(tip2));
+
+    let hdr_json = &p_alice["header"];
+    let header = BlockHeader {
+        version: hdr_json["version"].as_u64().unwrap() as u32,
+        height: hdr_json["height"].as_u64().unwrap(),
+        timestamp: hdr_json["timestamp"].as_u64().unwrap(),
+        prev_hash: decode_hex32(hdr_json["prev_hash"].as_str().unwrap()),
+        tx_root: decode_hex32(hdr_json["tx_root"].as_str().unwrap()),
+        state_root: decode_hex32(hdr_json["state_root"].as_str().unwrap()),
+        miner: parse_address_flexible(hdr_json["miner"].as_str().unwrap()).unwrap(),
+        target: decode_hex32(hdr_json["target"].as_str().unwrap()),
+        nonce: hdr_json["nonce"].as_u64().unwrap(),
+    };
+    assert_eq!(header.hash(), tip2);
+    assert!(meets_target(&header.hash(), &header.target));
+
+    let alice_acct = AccountState {
+        balance: p_alice["account"]["balance"].as_u64().unwrap(),
+        nonce: p_alice["account"]["nonce"].as_u64().unwrap(),
+    };
+    assert_eq!(
+        alice_acct.balance,
+        block_reward(block_reward(0))
+            + block_reward(block_reward(0) + block_reward(block_reward(0)))
+    );
+
+    let parse_proof = |v: &serde_json::Value| -> SmtProof {
+        let siblings: Vec<Hash> = v["proof"]["siblings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| decode_hex32(s.as_str().unwrap()))
+            .collect();
+        let leaf = v["proof"]["leaf"].as_object().map(|obj| {
+            (
+                parse_address_flexible(obj["address"].as_str().unwrap()).unwrap(),
+                AccountState {
+                    balance: obj["balance"].as_u64().unwrap(),
+                    nonce: obj["nonce"].as_u64().unwrap(),
+                },
+            )
+        });
+        SmtProof { siblings, leaf }
+    };
+
+    let smt_proof_alice = parse_proof(&p_alice);
+    assert!(verify_smt_proof(
+        &header.state_root,
+        &alice.address(),
+        Some(&alice_acct),
+        &smt_proof_alice
+    ));
+
+    // Tampered balance must fail light-client verification.
+    let tampered_acct = AccountState {
+        balance: alice_acct.balance + 1,
+        nonce: alice_acct.nonce,
+    };
+    assert!(!verify_smt_proof(
+        &header.state_root,
+        &alice.address(),
+        Some(&tampered_acct),
+        &smt_proof_alice
+    ));
+
+    // 2. Non-inclusion proof for unfunded address.
+    let p_unfunded: serde_json::Value = client
+        .get(format!("http://{rpc}/v1/proof/{unfunded_b32}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(p_unfunded["account"].is_null());
+    let smt_proof_unfunded = parse_proof(&p_unfunded);
+    assert!(verify_smt_proof(
+        &header.state_root,
+        &unfunded.address(),
+        None,
+        &smt_proof_unfunded
+    ));
+
+    node.shutdown().await;
+}

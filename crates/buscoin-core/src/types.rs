@@ -13,7 +13,6 @@ const CTX_TX_ID: &str = "buscoin.v1.tx.id";
 const CTX_MERKLE_LEAF: &str = "buscoin.v1.merkle.leaf";
 const CTX_MERKLE_NODE: &str = "buscoin.v1.merkle.node";
 const CTX_BLOCK_HEADER: &str = "buscoin.v1.block.header";
-const CTX_STATE_ROOT: &str = "buscoin.v1.state.root";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountState {
@@ -237,21 +236,4 @@ pub fn decode_tx_bounded(bytes: &[u8]) -> Result<Transaction, bincode::Error> {
 
 pub fn decode_block_bounded(bytes: &[u8]) -> Result<Block, bincode::Error> {
     bounded_bincode_deserialize(bytes, MAX_BLOCK_BYTES as u64)
-}
-
-/// Deterministic commitment over canonically ordered non-empty accounts.
-pub fn compute_state_root<'a, I>(sorted_accounts: I) -> Hash
-where
-    I: IntoIterator<Item = (&'a Address, &'a AccountState)>,
-{
-    let mut h = blake3::Hasher::new_derive_key(CTX_STATE_ROOT);
-    for (addr, acct) in sorted_accounts {
-        if acct.is_empty() {
-            continue;
-        }
-        h.update(addr);
-        h.update(&acct.balance.to_le_bytes());
-        h.update(&acct.nonce.to_le_bytes());
-    }
-    *h.finalize().as_bytes()
 }
