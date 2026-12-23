@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/buscoin-core",
+    "crates/buscoin-storage",
+    "crates/buscoin-node",
+    "crates/buscoin-cli",
+]
+
+# Optimize pure-Rust PQ/KDF crypto dependencies in dev/test builds so SLH-DSA & Argon2id run fast.
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
