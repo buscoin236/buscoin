@@ -1,10 +1,11 @@
-use crate::params::STOPS_PER_BUS;
+use crate::params::{Network, STOPS_PER_BUS};
 use crate::types::Address;
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 use thiserror::Error;
 
 pub const ADDRESS_HRP: &str = "bus";
+pub const TESTNET_ADDRESS_HRP: &str = "tbus";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AddressError {
@@ -32,22 +33,29 @@ pub enum AmountError {
     Overflow,
 }
 
-/// Encodes a 32-byte Ed25519 public key as a Bech32m `bus1...` address.
-pub fn encode_address(addr: &Address) -> String {
-    let hrp = Hrp::parse_unchecked(ADDRESS_HRP);
+/// Encodes a 32-byte hash-committed address as Bech32m using `network.params().hrp`.
+pub fn encode_address_for_network(addr: &Address, network: Network) -> String {
+    let hrp_str = network.params().hrp;
+    let hrp = Hrp::parse_unchecked(hrp_str);
     bech32::encode::<Bech32m>(hrp, addr).expect("valid static HRP and 32-byte payload")
 }
 
-/// Decodes and strictly validates a Bech32m `bus1...` address (checksum, HRP, 32-byte length).
-pub fn decode_address(s: &str) -> Result<Address, AddressError> {
+/// Encodes a 32-byte address with the default `bus` HRP (Mainnet / Devnet).
+pub fn encode_address(addr: &Address) -> String {
+    encode_address_for_network(addr, Network::Devnet)
+}
+
+/// Decodes and validates a Bech32m address against `network.params().hrp`.
+pub fn decode_address_for_network(s: &str, network: Network) -> Result<Address, AddressError> {
+    let expected_str = network.params().hrp;
     let trimmed = s.trim();
     let checked = CheckedHrpstring::new::<Bech32m>(trimmed)
         .map_err(|e| AddressError::InvalidBech32m(e.to_string()))?;
 
-    let expected_hrp = Hrp::parse_unchecked(ADDRESS_HRP);
+    let expected_hrp = Hrp::parse_unchecked(expected_str);
     if checked.hrp() != expected_hrp {
         return Err(AddressError::BadHrp {
-            expected: ADDRESS_HRP.to_string(),
+            expected: expected_str.to_string(),
             got: checked.hrp().to_string(),
         });
     }
@@ -61,15 +69,34 @@ pub fn decode_address(s: &str) -> Result<Address, AddressError> {
         .try_into()
         .map_err(|v: Vec<u8>| AddressError::BadLength(v.len()))?;
 
-    // Reject non-zero trailing padding bits by requiring canonical round-trip equality.
-    if !encode_address(&addr).eq_ignore_ascii_case(trimmed) {
+    if !encode_address_for_network(&addr, network).eq_ignore_ascii_case(trimmed) {
         return Err(AddressError::NonCanonical);
     }
     Ok(addr)
 }
 
-/// Accepts either a Bech32m `bus1...` address or a 64-character hex public key.
-pub fn parse_address_flexible(s: &str) -> Result<Address, AddressError> {
+/// Decodes a Bech32m address allowing either `bus` (Mainnet/Devnet) or `tbus` (Testnet),
+/// returning the detected `Network` alongside the decoded 32-byte `Address`.
+pub fn decode_address_any_network(s: &str) -> Result<(Network, Address), AddressError> {
+    if let Ok(addr) = decode_address_for_network(s, Network::Devnet) {
+        return Ok((Network::Devnet, addr));
+    }
+    match decode_address_for_network(s, Network::Testnet) {
+        Ok(addr) => Ok((Network::Testnet, addr)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Decodes and strictly validates a Bech32m `bus1...` address (checksum, HRP, 32-byte length).
+pub fn decode_address(s: &str) -> Result<Address, AddressError> {
+    decode_address_for_network(s, Network::Devnet)
+}
+
+/// Accepts either a network-matching Bech32m address or a 64-character hex address.
+pub fn parse_address_flexible_for_network(
+    s: &str,
+    network: Network,
+) -> Result<Address, AddressError> {
     let trimmed = s.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
@@ -80,7 +107,12 @@ pub fn parse_address_flexible(s: &str) -> Result<Address, AddressError> {
         }
         return Ok(out);
     }
-    decode_address(trimmed)
+    decode_address_for_network(trimmed, network)
+}
+
+/// Accepts either a Bech32m `bus1...` address or a 64-character hex address.
+pub fn parse_address_flexible(s: &str) -> Result<Address, AddressError> {
+    parse_address_flexible_for_network(s, Network::Devnet)
 }
 
 /// Pure-integer decimal BUS parser (zero floats, max 6 decimal places).

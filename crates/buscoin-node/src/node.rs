@@ -1,5 +1,5 @@
-use crate::mempool::{Mempool, MempoolError};
-use crate::miner::mine_parallel;
+use crate::mempool::{Mempool, MempoolError, MempoolSnapshot};
+use crate::miner::mine_parallel_for_network;
 use crate::p2p::config::{
     should_enforce_subnet, subnet_of, BanList, P2pConfig, SubnetPrefix, TokenBucket,
 };
@@ -14,18 +14,21 @@ use crate::p2p::peer::{
 };
 use crate::p2p::peer_book::{is_valid_peer_addr, PeerBook};
 use crate::p2p::protocol::{NetMessage, MAX_PEERS_PER_MSG};
-use buscoin_core::consensus::{validate_block_structure, ConsensusError};
-use buscoin_core::params::{CHAIN_ID, MAX_TXS_PER_BLOCK, PROTOCOL_VERSION};
-use buscoin_core::pow::meets_target;
+use buscoin_core::consensus::{validate_block_structure_for_network, ConsensusError};
+use buscoin_core::params::{Network, MAX_TXS_PER_BLOCK, PROTOCOL_VERSION};
+use buscoin_core::pow::meets_target_for_network;
 use buscoin_core::types::{AccountState, Address, Block, BlockHeader, Hash, Transaction};
-use buscoin_storage::{AccountProofBundle, ChainStore, StorageError, SubmitOutcome};
+use buscoin_storage::{
+    AccountProofBundle, BlockDetails, BlockId, BlockSummary, ChainStore, StorageError,
+    SubmitOutcome,
+};
 use rand::RngCore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -38,11 +41,13 @@ const ACTOR_QUEUE_CAP: usize = 1_024;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
+    pub network: Network,
     pub db_path: PathBuf,
     pub node_key_path: Option<PathBuf>,
     pub peer_book_path: Option<PathBuf>,
     pub listen_addr: SocketAddr,
     pub seeds: Vec<SocketAddr>,
+    pub seed_hosts: Vec<String>,
     pub p2p: P2pConfig,
     pub mine: bool,
     pub miner_pubkey: Address,
@@ -51,12 +56,23 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     pub fn for_test(db_path: PathBuf, listen_addr: SocketAddr, miner_pubkey: Address) -> Self {
+        Self::for_network_test(Network::Devnet, db_path, listen_addr, miner_pubkey)
+    }
+
+    pub fn for_network_test(
+        network: Network,
+        db_path: PathBuf,
+        listen_addr: SocketAddr,
+        miner_pubkey: Address,
+    ) -> Self {
         Self {
+            network,
             db_path,
             node_key_path: None,
             peer_book_path: None,
             listen_addr,
             seeds: Vec::new(),
+            seed_hosts: Vec::new(),
             p2p: P2pConfig::default(),
             mine: false,
             miner_pubkey,
@@ -67,6 +83,8 @@ impl NodeConfig {
 
 #[derive(Clone, Debug)]
 pub struct NodeStatus {
+    pub network: Network,
+    pub chain_id: u32,
     pub node_id: Hash,
     pub genesis_hash: Hash,
     pub tip_hash: Hash,
@@ -81,6 +99,20 @@ pub struct NodeStatus {
     pub outbound_peers: usize,
     pub orphan_count: usize,
     pub total_supply: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum TxLookupStatus {
+    Confirmed {
+        block_hash: Hash,
+        height: u64,
+        confirmations: u64,
+        tx_index: u32,
+        tx: Transaction,
+    },
+    Pending {
+        tx: Transaction,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +237,26 @@ pub enum ActorMsg {
         height: u64,
         reply: oneshot::Sender<Result<Option<Block>, NodeError>>,
     },
+    GetRecentBlocks {
+        limit: usize,
+        before_height: Option<u64>,
+        reply: oneshot::Sender<Result<Vec<BlockSummary>, NodeError>>,
+    },
+    GetBlockDetails {
+        id: BlockId,
+        reply: oneshot::Sender<Result<Option<BlockDetails>, NodeError>>,
+    },
+    GetTxStatus {
+        txid: Hash,
+        reply: oneshot::Sender<Result<Option<TxLookupStatus>, NodeError>>,
+    },
+    GetMempoolSnapshot {
+        top_n: usize,
+        reply: oneshot::Sender<MempoolSnapshot>,
+    },
+    SeedAddrsResolved {
+        addrs: Vec<SocketAddr>,
+    },
     GetTipHeader {
         reply: oneshot::Sender<Result<BlockHeader, NodeError>>,
     },
@@ -221,6 +273,7 @@ pub enum ActorMsg {
 #[derive(Clone)]
 pub struct NodeHandle {
     tx: mpsc::Sender<ActorMsg>,
+    pub network: Network,
     pub listen_addr: SocketAddr,
     pub node_nonce: u64,
     pub node_id: Hash,
@@ -228,7 +281,7 @@ pub struct NodeHandle {
 
 impl NodeHandle {
     pub async fn spawn(config: NodeConfig) -> Result<Self, NodeError> {
-        let store = ChainStore::open(&config.db_path)?;
+        let store = ChainStore::open_for_network(&config.db_path, config.network)?;
         store.ensure_default_genesis()?;
 
         let noise_kp = match &config.node_key_path {
@@ -310,6 +363,7 @@ impl NodeHandle {
 
         Ok(Self {
             tx,
+            network: config.network,
             listen_addr,
             node_nonce,
             node_id,
@@ -419,6 +473,50 @@ impl NodeHandle {
             .await
             .map_err(|_| NodeError::ActorClosed)?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_recent_blocks(
+        &self,
+        limit: usize,
+        before_height: Option<u64>,
+    ) -> Result<Vec<BlockSummary>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetRecentBlocks {
+                limit,
+                before_height,
+                reply,
+            })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_block_details(&self, id: BlockId) -> Result<Option<BlockDetails>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetBlockDetails { id, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_tx_status(&self, txid: Hash) -> Result<Option<TxLookupStatus>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetTxStatus { txid, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_mempool_snapshot(&self, top_n: usize) -> Result<MempoolSnapshot, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::GetMempoolSnapshot { top_n, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
     pub async fn tip_header(&self) -> Result<BlockHeader, NodeError> {
@@ -568,12 +666,16 @@ struct PeerEntry {
 }
 
 struct ChainActor {
+    network: Network,
     store: ChainStore,
     mempool: Mempool,
     peers: HashMap<PeerId, PeerEntry>,
     ban_list: BanList,
     inbound_rate_limiters: HashMap<IpAddr, TokenBucket>,
     peer_book: PeerBook,
+    seed_hosts: Vec<String>,
+    last_dns_lookup: Option<Instant>,
+    dns_lookup_in_flight: bool,
     dialing_addrs: HashSet<SocketAddr>,
     discovery_cursor: usize,
     p2p: P2pConfig,
@@ -626,12 +728,16 @@ impl ChainActor {
         }
 
         Self {
+            network: config.network,
             store,
             mempool: Mempool::new(),
             peers: HashMap::new(),
             ban_list,
             inbound_rate_limiters: HashMap::new(),
             peer_book,
+            seed_hosts: config.seed_hosts.clone(),
+            last_dns_lookup: None,
+            dns_lookup_in_flight: false,
             dialing_addrs: HashSet::new(),
             discovery_cursor: 0,
             p2p,
@@ -658,6 +764,9 @@ impl ChainActor {
         if self.mine_enabled {
             self.maybe_start_mining();
         }
+        if !self.seed_hosts.is_empty() {
+            self.spawn_dns_seed_lookup();
+        }
 
         let mut discovery_tick = tokio::time::interval(self.p2p.peer_discovery_interval);
         discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -673,9 +782,18 @@ impl ChainActor {
             tokio::select! {
                 _ = discovery_tick.tick() => {
                     self.run_peer_discovery_tick();
+                    if self.count_direction(PeerDirection::Outbound) == 0 && !self.seed_hosts.is_empty() {
+                        self.spawn_dns_seed_lookup();
+                    }
                 }
                 _ = dial_tick.tick() => {
                     self.run_outbound_dial_tick();
+                    if self.count_direction(PeerDirection::Outbound) == 0
+                        && !self.seed_hosts.is_empty()
+                        && self.last_dns_lookup.is_none_or(|t| t.elapsed() >= self.p2p.reconnect_base_delay.max(Duration::from_secs(10)))
+                    {
+                        self.spawn_dns_seed_lookup();
+                    }
                 }
                 maybe_msg = rx.recv() => {
                     let Some(msg) = maybe_msg else {
@@ -807,6 +925,69 @@ impl ChainActor {
                         None => Ok(None),
                     });
                 let _ = reply.send(res.map_err(NodeError::from));
+            }
+            ActorMsg::GetRecentBlocks {
+                limit,
+                before_height,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.store
+                        .get_recent_headers(limit, before_height)
+                        .map_err(NodeError::from),
+                );
+            }
+            ActorMsg::GetBlockDetails { id, reply } => {
+                let _ = reply.send(
+                    self.store
+                        .get_block_by_hash_or_height(id)
+                        .map_err(NodeError::from),
+                );
+            }
+            ActorMsg::GetTxStatus { txid, reply } => {
+                let res = (|| -> Result<Option<TxLookupStatus>, NodeError> {
+                    if let Some((block_hash, height, tx_index, tx)) =
+                        self.store.get_tx_location(&txid)?
+                    {
+                        let (_, tip_meta) = self.store.tip_meta()?;
+                        let confirmations =
+                            tip_meta.height.saturating_sub(height).saturating_add(1);
+                        return Ok(Some(TxLookupStatus::Confirmed {
+                            block_hash,
+                            height,
+                            confirmations,
+                            tx_index,
+                            tx,
+                        }));
+                    }
+                    if let Some(tx) = self.mempool.get(&txid) {
+                        return Ok(Some(TxLookupStatus::Pending { tx }));
+                    }
+                    Ok(None)
+                })();
+                let _ = reply.send(res);
+            }
+            ActorMsg::GetMempoolSnapshot { top_n, reply } => {
+                let _ = reply.send(self.mempool.summary(top_n));
+            }
+            ActorMsg::SeedAddrsResolved { addrs } => {
+                self.dns_lookup_in_flight = false;
+                let allow_loopback = self.listen_addr.ip().is_loopback();
+                let mut added = false;
+                for addr in addrs {
+                    if addr != self.listen_addr
+                        && addr.port() != 0
+                        && !addr.ip().is_unspecified()
+                        && (addr.ip().is_loopback() || is_valid_peer_addr(addr, allow_loopback))
+                    {
+                        self.peer_book.add_seed(addr);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.peer_book.save_atomic();
+                    self.run_outbound_dial_tick();
+                }
             }
             ActorMsg::GetTipHeader { reply } => {
                 let _ = reply.send(self.store.tip_header().map_err(NodeError::from));
@@ -980,13 +1161,43 @@ impl ChainActor {
         let (_, tip_meta) = self.store.tip_meta()?;
         Ok(LocalHello {
             protocol_version: PROTOCOL_VERSION,
-            chain_id: CHAIN_ID,
+            chain_id: self.network.params().chain_id,
             genesis_hash,
             tip_height: tip_meta.height,
             tip_work: tip_meta.cumulative_work,
             listen_port: self.listen_addr.port(),
             node_nonce: self.node_nonce,
         })
+    }
+
+    fn spawn_dns_seed_lookup(&mut self) {
+        if self.dns_lookup_in_flight || self.seed_hosts.is_empty() {
+            return;
+        }
+        self.dns_lookup_in_flight = true;
+        self.last_dns_lookup = Some(Instant::now());
+        let seeds = self.seed_hosts.clone();
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            let mut resolved = Vec::new();
+            for seed in seeds {
+                match tokio::net::lookup_host(seed.as_str()).await {
+                    Ok(addrs) => {
+                        let before = resolved.len();
+                        resolved.extend(addrs);
+                        if resolved.len() == before {
+                            tracing::warn!(%seed, "DNS seed resolved to zero socket addresses");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%seed, error = %err, "DNS seed resolution failed; continuing startup");
+                    }
+                }
+            }
+            let _ = tx
+                .send(ActorMsg::SeedAddrsResolved { addrs: resolved })
+                .await;
+        });
     }
 
     fn handle_accept_inbound(&mut self, stream: TcpStream, remote_addr: SocketAddr) {
@@ -1349,7 +1560,9 @@ impl ChainActor {
         let mut needed = Vec::new();
 
         for hdr in &headers {
-            if hdr.version != PROTOCOL_VERSION || !meets_target(&hdr.hash(), &hdr.target) {
+            if hdr.version != PROTOCOL_VERSION
+                || !meets_target_for_network(&hdr.hash(), &hdr.target, self.network)
+            {
                 self.penalize_peer(peer_id, PENALTY_INVALID_BLOCK);
                 return;
             }
@@ -1412,7 +1625,7 @@ impl ChainActor {
             return Ok(SubmitOutcome::AlreadyKnown);
         }
 
-        if let Err(err) = validate_block_structure(&block) {
+        if let Err(err) = validate_block_structure_for_network(&block, self.network) {
             if let Some(pid) = source {
                 self.penalize_peer(pid, PENALTY_INVALID_BLOCK);
             }
@@ -1552,8 +1765,10 @@ impl ChainActor {
         let threads = self.miner_threads;
         let actor_tx = self.self_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let network = self.network;
         tokio::task::spawn_blocking(move || {
-            let Some(report) = mine_parallel(template.header, cancel, threads) else {
+            let Some(report) = mine_parallel_for_network(template.header, cancel, threads, network)
+            else {
                 let _ = reply.send(Err(NodeError::MineCancelled));
                 return;
             };
@@ -1586,8 +1801,11 @@ impl ChainActor {
 
         let threads = self.miner_threads;
         let actor_tx = self.self_tx.clone();
+        let network = self.network;
         tokio::task::spawn_blocking(move || {
-            if let Some(report) = mine_parallel(template.header, cancel, threads) {
+            if let Some(report) =
+                mine_parallel_for_network(template.header, cancel, threads, network)
+            {
                 let mined = Block {
                     header: report.header,
                     transactions: template.transactions,
@@ -1612,6 +1830,8 @@ impl ChainActor {
         let inbound_peers = self.count_direction(PeerDirection::Inbound);
         let outbound_peers = self.count_direction(PeerDirection::Outbound);
         Ok(NodeStatus {
+            network: self.network,
+            chain_id: self.network.params().chain_id,
             node_id: self.node_id,
             genesis_hash,
             tip_hash,

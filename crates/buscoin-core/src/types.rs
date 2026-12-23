@@ -1,5 +1,5 @@
 use crate::crypto::{derive_address, verify_bundle, KeyMaterial, PublicKeyBundle, SignatureBundle};
-use crate::params::{CHAIN_ID, MAX_BLOCK_BYTES, MAX_TX_BYTES, PROTOCOL_VERSION};
+use crate::params::{Network, MAX_BLOCK_BYTES, MAX_TX_BYTES, PROTOCOL_VERSION};
 use bincode::Options;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,8 @@ impl Transaction {
         *h.finalize().as_bytes()
     }
 
-    pub fn new_signed(
+    pub fn new_signed_for_network(
+        network: Network,
         sender: &KeyMaterial,
         to: Address,
         amount: u64,
@@ -60,7 +61,7 @@ impl Transaction {
         nonce: u64,
     ) -> Self {
         let mut tx = Self {
-            chain_id: CHAIN_ID,
+            chain_id: network.params().chain_id,
             from: sender.address(),
             to,
             amount,
@@ -79,13 +80,23 @@ impl Transaction {
         tx
     }
 
-    /// Strict dual-tier verification:
-    /// 1. `chain_id == CHAIN_ID`
+    pub fn new_signed(
+        sender: &KeyMaterial,
+        to: Address,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+    ) -> Self {
+        Self::new_signed_for_network(Network::Devnet, sender, to, amount, fee, nonce)
+    }
+
+    /// Strict dual-tier verification for `network`:
+    /// 1. `chain_id == network.params().chain_id`
     /// 2. `derive_address(&self.public_key) == self.from`
     /// 3. Matching `SigScheme` and exact FIPS byte lengths
     /// 4. Both underlying signatures verify strictly under `TX_SIGN_CONTEXT`.
-    pub fn verify_signature(&self) -> bool {
-        if self.chain_id != CHAIN_ID {
+    pub fn verify_signature_for_network(&self, network: Network) -> bool {
+        if self.chain_id != network.params().chain_id {
             return false;
         }
         if !self.public_key.validate_lengths() || !self.signature.validate_lengths() {
@@ -95,6 +106,11 @@ impl Transaction {
             return false;
         }
         verify_bundle(&self.signing_digest(), &self.public_key, &self.signature)
+    }
+
+    /// Strict dual-tier verification on Devnet.
+    pub fn verify_signature(&self) -> bool {
+        self.verify_signature_for_network(Network::Devnet)
     }
 
     pub fn tx_id(&self) -> Hash {

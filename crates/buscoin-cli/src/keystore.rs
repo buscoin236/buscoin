@@ -1,6 +1,9 @@
 use argon2::{Algorithm, Argon2, Params, Version};
-use buscoin_core::address::{decode_address, encode_address};
+use buscoin_core::address::{
+    decode_address_any_network, decode_address_for_network, encode_address_for_network,
+};
 use buscoin_core::crypto::{KeyMaterial, KeySeed};
+use buscoin_core::params::Network;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use clap::ValueEnum;
@@ -121,26 +124,36 @@ fn serialize_seed(seed: &KeySeed) -> (KeystoreTier, Zeroizing<Vec<u8>>) {
 }
 
 impl Keystore {
-    /// Generates a new dual-tier PQ keypair and encrypts its compact seeds.
-    pub fn generate(
+    /// Generates a new dual-tier PQ keypair and encrypts its compact seeds for `network`.
+    pub fn generate_for_network(
         tier: KeystoreTier,
         passphrase: &Zeroizing<String>,
+        network: Network,
     ) -> Result<Self, KeystoreError> {
         let km = match tier {
             KeystoreTier::Standard => KeyMaterial::generate_standard(),
             KeystoreTier::Vault => KeyMaterial::generate_vault(),
         };
-        Self::from_key_material(&km, passphrase)
+        Self::from_key_material_for_network(&km, passphrase, network)
     }
 
-    /// Encrypts an existing `KeyMaterial`'s compact seeds with Argon2id + ChaCha20Poly1305.
-    pub fn from_key_material(
+    /// Generates a new dual-tier PQ keypair and encrypts its compact seeds (default `bus` HRP).
+    pub fn generate(
+        tier: KeystoreTier,
+        passphrase: &Zeroizing<String>,
+    ) -> Result<Self, KeystoreError> {
+        Self::generate_for_network(tier, passphrase, Network::Devnet)
+    }
+
+    /// Encrypts an existing `KeyMaterial`'s compact seeds with Argon2id + ChaCha20Poly1305 for `network`.
+    pub fn from_key_material_for_network(
         km: &KeyMaterial,
         passphrase: &Zeroizing<String>,
+        network: Network,
     ) -> Result<Self, KeystoreError> {
         let (tier, seed_bytes) = serialize_seed(km.seed());
         let tier_str = tier.as_str().to_string();
-        let address = encode_address(&km.address());
+        let address = encode_address_for_network(&km.address(), network);
 
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; 12];
@@ -177,6 +190,25 @@ impl Keystore {
         })
     }
 
+    /// Encrypts an existing `KeyMaterial`'s compact seeds with default `bus` HRP.
+    pub fn from_key_material(
+        km: &KeyMaterial,
+        passphrase: &Zeroizing<String>,
+    ) -> Result<Self, KeystoreError> {
+        Self::from_key_material_for_network(km, passphrase, Network::Devnet)
+    }
+
+    /// Decrypts the compact seeds and reconstructs `KeyMaterial`, enforcing `network` HRP.
+    pub fn decrypt_key_material_for_network(
+        &self,
+        passphrase: &Zeroizing<String>,
+        network: Network,
+    ) -> Result<KeyMaterial, KeystoreError> {
+        let _ = decode_address_for_network(&self.address, network)
+            .map_err(|e| KeystoreError::InvalidField(format!("address: {e}")))?;
+        self.decrypt_key_material(passphrase)
+    }
+
     /// Decrypts the compact seeds and reconstructs `KeyMaterial`, verifying address commitment.
     pub fn decrypt_key_material(
         &self,
@@ -191,7 +223,7 @@ impl Keystore {
             return Err(KeystoreError::UnsupportedKdf(self.kdf.clone()));
         }
 
-        let expected_addr = decode_address(&self.address)
+        let (_, expected_addr) = decode_address_any_network(&self.address)
             .map_err(|e| KeystoreError::InvalidField(format!("address: {e}")))?;
 
         let salt: [u8; 16] = hex::decode(&self.salt_hex)
@@ -345,7 +377,10 @@ mod tests {
             assert!(ks.address.starts_with("bus1"));
 
             let km = ks.decrypt_key_material(&pw).unwrap();
-            assert_eq!(encode_address(&km.address()), ks.address);
+            assert_eq!(
+                encode_address_for_network(&km.address(), Network::Devnet),
+                ks.address
+            );
 
             assert!(matches!(
                 ks.decrypt_key_material(&wrong_pw),
@@ -354,7 +389,7 @@ mod tests {
 
             // Tampered address (AAD mismatch) fails AEAD authentication.
             let mut tampered_addr = ks.clone();
-            tampered_addr.address = encode_address(&[0x99u8; 32]);
+            tampered_addr.address = encode_address_for_network(&[0x99u8; 32], Network::Devnet);
             assert!(matches!(
                 tampered_addr.decrypt_key_material(&pw),
                 Err(KeystoreError::DecryptionFailed)
@@ -384,8 +419,27 @@ mod tests {
             }
             let loaded = Keystore::load(&path).unwrap();
             let loaded_km = loaded.decrypt_key_material(&pw).unwrap();
-            assert_eq!(encode_address(&loaded_km.address()), ks.address);
+            assert_eq!(
+                encode_address_for_network(&loaded_km.address(), Network::Devnet),
+                ks.address
+            );
             let _ = std::fs::remove_file(&path);
         }
+
+        // Testnet keystore produces tbus1... and rejects Mainnet/Devnet decryption.
+        let t_ks =
+            Keystore::generate_for_network(KeystoreTier::Standard, &pw, Network::Testnet).unwrap();
+        assert!(t_ks.address.starts_with("tbus1"));
+        assert!(t_ks
+            .decrypt_key_material_for_network(&pw, Network::Testnet)
+            .is_ok());
+        assert!(matches!(
+            t_ks.decrypt_key_material_for_network(&pw, Network::Mainnet),
+            Err(KeystoreError::InvalidField(_))
+        ));
+        assert!(matches!(
+            t_ks.decrypt_key_material_for_network(&pw, Network::Devnet),
+            Err(KeystoreError::InvalidField(_))
+        ));
     }
 }

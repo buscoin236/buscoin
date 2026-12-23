@@ -1,4 +1,5 @@
-use buscoin_core::pow::meets_target;
+use buscoin_core::params::Network;
+use buscoin_core::pow::meets_target_for_network;
 use buscoin_core::types::BlockHeader;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,12 +15,12 @@ pub struct MineReport {
     pub elapsed_ms: u128,
 }
 
-/// Multi-core cancellable PoW miner sharing `BlockHeader::prefix_hasher()`.
-/// Returns `None` if cancelled before a valid nonce is found.
-pub fn mine_parallel(
+/// Multi-core cancellable PoW miner parameterized by `network`.
+pub fn mine_parallel_for_network(
     template: BlockHeader,
     cancel: Arc<AtomicBool>,
     num_threads: usize,
+    network: Network,
 ) -> Option<MineReport> {
     let threads = num_threads.max(1);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -53,7 +54,7 @@ pub fn mine_parallel(
                 let digest = *h.finalize().as_bytes();
                 local_hashes += 1;
 
-                if meets_target(&digest, &target) {
+                if meets_target_for_network(&digest, &target, network) {
                     total_hashes.fetch_add(local_hashes, Ordering::Relaxed);
                     cancel.store(true, Ordering::Relaxed);
                     return Some(nonce);
@@ -73,4 +74,14 @@ pub fn mine_parallel(
             elapsed_ms: start.elapsed().as_millis(),
         }
     })
+}
+
+/// Multi-core cancellable PoW miner sharing `BlockHeader::prefix_hasher()`.
+/// Returns `None` if cancelled before a valid nonce is found.
+pub fn mine_parallel(
+    template: BlockHeader,
+    cancel: Arc<AtomicBool>,
+    num_threads: usize,
+) -> Option<MineReport> {
+    mine_parallel_for_network(template, cancel, num_threads, Network::Devnet)
 }

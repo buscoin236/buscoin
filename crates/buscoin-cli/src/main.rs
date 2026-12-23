@@ -1,9 +1,10 @@
 use buscoin_cli::keystore::{prompt_passphrase, Keystore, KeystoreTier};
 use buscoin_core::address::{
-    decode_address, format_bus_amount, parse_address_flexible, parse_bus_amount,
+    decode_address_for_network, encode_address_for_network, format_bus_amount,
+    parse_address_flexible_for_network, parse_bus_amount,
 };
-use buscoin_core::params::MIN_FEE_PER_BYTE;
-use buscoin_core::pow::meets_target;
+use buscoin_core::params::{Network, MIN_FEE_PER_BYTE};
+use buscoin_core::pow::meets_target_for_network;
 use buscoin_core::smt::{verify_smt_proof, SmtProof};
 use buscoin_core::types::{AccountState, BlockHeader, Hash, Transaction};
 use clap::{Parser, Subcommand};
@@ -16,6 +17,10 @@ use std::path::PathBuf;
     about = "Bus Coin v1.0 quantum-hardened offline wallet and RPC client"
 )]
 struct Cli {
+    /// Target network profile (devnet, testnet, or mainnet).
+    #[arg(long, global = true, default_value = "devnet")]
+    network: Network,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -29,20 +34,20 @@ enum Command {
     },
     /// Query node status and U-236 supply emission progress.
     Info {
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
-        rpc: String,
+        #[arg(long)]
+        rpc: Option<String>,
     },
-    /// Query account balance and nonces (accepts bus1... address, hex, or keystore path).
+    /// Query account balance and nonces (accepts Bech32m address, hex, or keystore path).
     Balance {
         target: String,
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
-        rpc: String,
+        #[arg(long)]
+        rpc: Option<String>,
     },
     /// Fetch and locally verify a cryptographic SMT inclusion/non-inclusion proof against header PoW + state_root.
     VerifyProof {
         address: String,
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
-        rpc: String,
+        #[arg(long)]
+        rpc: Option<String>,
     },
     /// Sign a transaction offline and broadcast it via node HTTP RPC.
     Send {
@@ -56,8 +61,8 @@ enum Command {
         fee: Option<String>,
         #[arg(long)]
         nonce: Option<u64>,
-        #[arg(long, default_value = "http://127.0.0.1:8545")]
-        rpc: String,
+        #[arg(long)]
+        rpc: Option<String>,
     },
 }
 
@@ -70,7 +75,7 @@ enum WalletCmd {
         #[arg(long, value_enum, default_value_t = KeystoreTier::Standard)]
         tier: KeystoreTier,
     },
-    /// Print the bus1... address of a keystore without decrypting.
+    /// Print the Bech32m address of a keystore without decrypting.
     Address {
         #[arg(long)]
         key: PathBuf,
@@ -79,6 +84,7 @@ enum WalletCmd {
 
 #[derive(Deserialize)]
 struct InfoResp {
+    network: String,
     node_id: String,
     chain_id: u32,
     height: u64,
@@ -160,12 +166,29 @@ fn decode_hash32(hex_str: &str) -> Result<Hash, Box<dyn std::error::Error>> {
     Ok(arr)
 }
 
-fn trim_rpc(url: &str) -> &str {
-    url.trim_end_matches('/')
+fn resolve_rpc(rpc: Option<String>, network: Network) -> String {
+    match rpc {
+        Some(u) => u.trim_end_matches('/').to_string(),
+        None => format!("http://127.0.0.1:{}", network.params().default_rpc_port),
+    }
+}
+
+fn resolve_address_target(
+    raw: &str,
+    network: Network,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if std::path::Path::new(raw).exists() {
+        let ks = Keystore::load(raw)?;
+        let addr = decode_address_for_network(&ks.address, network)?;
+        return Ok(encode_address_for_network(&addr, network));
+    }
+    let addr = parse_address_flexible_for_network(raw, network)?;
+    Ok(encode_address_for_network(&addr, network))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let network = cli.network;
     let client = reqwest::blocking::Client::new();
 
     match cli.command {
@@ -178,19 +201,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("passphrases do not match".into());
                     }
                 }
-                let ks = Keystore::generate(tier, &pw)?;
+                let ks = Keystore::generate_for_network(tier, &pw, network)?;
                 ks.save_atomic(&out)?;
+                println!("network: {network}");
                 println!("address: {}", ks.address);
                 println!("tier:    {}", ks.tier);
             }
             WalletCmd::Address { key } => {
                 let ks = Keystore::load(&key)?;
+                decode_address_for_network(&ks.address, network)?;
                 println!("{}", ks.address);
             }
         },
         Command::Info { rpc } => {
-            let url = format!("{}/v1/info", trim_rpc(&rpc));
+            let base = resolve_rpc(rpc, network);
+            let url = format!("{base}/v1/info");
             let resp: InfoResp = client.get(&url).send()?.error_for_status()?.json()?;
+            println!("network:              {}", resp.network);
             println!("node_id:              {}", resp.node_id);
             println!("chain_id:             0x{:08x}", resp.chain_id);
             println!("height:               {}", resp.height);
@@ -208,12 +235,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("mempool_size:         {}", resp.mempool_size);
         }
         Command::Balance { target, rpc } => {
-            let address_str = if parse_address_flexible(&target).is_ok() {
-                target
-            } else {
-                Keystore::load(&target)?.address
-            };
-            let url = format!("{}/v1/account/{}", trim_rpc(&rpc), address_str);
+            let base = resolve_rpc(rpc, network);
+            let address_str = resolve_address_target(&target, network)?;
+            let url = format!("{base}/v1/account/{address_str}");
             let resp: AccountResp = client.get(&url).send()?.error_for_status()?.json()?;
             println!("address:                {}", resp.address);
             println!(
@@ -230,13 +254,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::VerifyProof { address, rpc } => {
-            let addr_str = if parse_address_flexible(&address).is_ok() {
-                address
-            } else {
-                Keystore::load(&address)?.address
-            };
-            let target_addr = parse_address_flexible(&addr_str)?;
-            let url = format!("{}/v1/proof/{}", trim_rpc(&rpc), addr_str);
+            let base = resolve_rpc(rpc, network);
+            let addr_str = resolve_address_target(&address, network)?;
+            let target_addr = parse_address_flexible_for_network(&addr_str, network)?;
+            let url = format!("{base}/v1/proof/{addr_str}");
             let resp: ProofBundleResp = client.get(&url).send()?.error_for_status()?.json()?;
 
             let expected_hash = decode_hash32(&resp.block_hash)?;
@@ -247,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 prev_hash: decode_hash32(&resp.header.prev_hash)?,
                 tx_root: decode_hash32(&resp.header.tx_root)?,
                 state_root: decode_hash32(&resp.header.state_root)?,
-                miner: parse_address_flexible(&resp.header.miner)?,
+                miner: parse_address_flexible_for_network(&resp.header.miner, network)?,
                 target: decode_hash32(&resp.header.target)?,
                 nonce: resp.header.nonce,
             };
@@ -256,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if computed_hash != expected_hash {
                 return Err("header hash mismatch".into());
             }
-            if !meets_target(&computed_hash, &header.target) {
+            if !meets_target_for_network(&computed_hash, &header.target, network) {
                 return Err("header PoW target check failed".into());
             }
             if header.height != resp.height {
@@ -273,7 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let leaf = match resp.proof.leaf {
                 Some(l) => Some((
-                    parse_address_flexible(&l.address)?,
+                    parse_address_flexible_for_network(&l.address, network)?,
                     AccountState {
                         balance: l.balance,
                         nonce: l.nonce,
@@ -293,6 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let (bal, nonce) = account.as_ref().map_or((0, 0), |a| (a.balance, a.nonce));
             println!("status:      {status_label}");
+            println!("network:     {network}");
             println!("address:     {}", resp.address);
             println!("height:      {}", resp.height);
             println!("block_hash:  {}", resp.block_hash);
@@ -309,35 +331,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             nonce,
             rpc,
         } => {
-            let to_addr = decode_address(&to)?;
+            let base = resolve_rpc(rpc, network);
+            let to_addr = decode_address_for_network(&to, network)?;
             let amount_stops = parse_bus_amount(&amount)?;
             let ks = Keystore::load(&key)?;
+            decode_address_for_network(&ks.address, network)?;
 
             let tx_nonce = match nonce {
                 Some(n) => n,
                 None => {
-                    let url = format!("{}/v1/account/{}", trim_rpc(&rpc), ks.address);
+                    let url = format!("{base}/v1/account/{}", ks.address);
                     let acct: AccountResp = client.get(&url).send()?.error_for_status()?.json()?;
                     acct.next_pending_nonce
                 }
             };
 
             let pw = prompt_passphrase("Wallet passphrase: ")?;
-            let km = ks.decrypt_key_material(&pw)?;
+            let km = ks.decrypt_key_material_for_network(&pw, network)?;
             drop(pw);
 
             let fee_stops = match fee {
                 Some(f) => parse_bus_amount(&f)?,
                 None => {
-                    let probe = Transaction::new_signed(&km, to_addr, amount_stops, 0, tx_nonce);
+                    let probe = Transaction::new_signed_for_network(
+                        network,
+                        &km,
+                        to_addr,
+                        amount_stops,
+                        0,
+                        tx_nonce,
+                    );
                     (probe.encoded_size() as u64).saturating_mul(MIN_FEE_PER_BYTE)
                 }
             };
 
-            let tx = Transaction::new_signed(&km, to_addr, amount_stops, fee_stops, tx_nonce);
+            let tx = Transaction::new_signed_for_network(
+                network,
+                &km,
+                to_addr,
+                amount_stops,
+                fee_stops,
+                tx_nonce,
+            );
             drop(km);
 
-            let url = format!("{}/v1/tx", trim_rpc(&rpc));
+            let url = format!("{base}/v1/tx");
             let resp = client.post(&url).json(&tx).send()?;
             if resp.status().is_success() {
                 let ok: TxAcceptResp = resp.json()?;

@@ -69,6 +69,23 @@ impl From<StorageError> for MempoolError {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MempoolTxSummary {
+    pub tx: Transaction,
+    pub tx_id: Hash,
+    pub size_bytes: usize,
+    pub fee_per_byte: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MempoolSnapshot {
+    pub count: usize,
+    pub total_bytes: usize,
+    pub min_fee_per_byte: u64,
+    pub max_fee_per_byte: u64,
+    pub top_txs: Vec<MempoolTxSummary>,
+}
+
 #[derive(Clone)]
 struct PendingEntry {
     tx: Transaction,
@@ -149,9 +166,67 @@ impl Mempool {
         self.tx_ids.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn contains(&self, tx_id: &Hash) -> bool {
         self.tx_ids.contains(tx_id)
+    }
+
+    pub fn get(&self, tx_id: &Hash) -> Option<Transaction> {
+        if !self.tx_ids.contains(tx_id) {
+            return None;
+        }
+        for queue in self.by_sender.values() {
+            for entry in queue.values() {
+                if &entry.tx_id == tx_id {
+                    return Some(entry.tx.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn summary(&self, top_n: usize) -> MempoolSnapshot {
+        if self.tx_ids.is_empty() {
+            return MempoolSnapshot {
+                count: 0,
+                total_bytes: 0,
+                min_fee_per_byte: 0,
+                max_fee_per_byte: 0,
+                top_txs: Vec::new(),
+            };
+        }
+
+        let mut all: Vec<MempoolTxSummary> = Vec::with_capacity(self.tx_ids.len());
+        let mut min_rate = u64::MAX;
+        let mut max_rate = 0u64;
+
+        for queue in self.by_sender.values() {
+            for entry in queue.values() {
+                let size_u64 = entry.size.max(1) as u64;
+                let rate = entry.tx.fee / size_u64;
+                min_rate = min_rate.min(rate);
+                max_rate = max_rate.max(rate);
+                all.push(MempoolTxSummary {
+                    tx: entry.tx.clone(),
+                    tx_id: entry.tx_id,
+                    size_bytes: entry.size,
+                    fee_per_byte: rate,
+                });
+            }
+        }
+
+        all.sort_by(|a, b| {
+            cmp_rate(b.tx.fee, b.size_bytes, a.tx.fee, a.size_bytes)
+                .then_with(|| a.tx_id.cmp(&b.tx_id))
+        });
+        all.truncate(top_n);
+
+        MempoolSnapshot {
+            count: self.tx_ids.len(),
+            total_bytes: self.total_bytes,
+            min_fee_per_byte: if min_rate == u64::MAX { 0 } else { min_rate },
+            max_fee_per_byte: max_rate,
+            top_txs: all,
+        }
     }
 
     /// Returns `(next_pending_nonce, pending_outgoing_total)` for `addr`.
@@ -192,7 +267,7 @@ impl Mempool {
                 got: tx.fee,
             });
         }
-        if !tx.verify_signature() {
+        if !tx.verify_signature_for_network(store.network()) {
             return Err(MempoolError::InvalidSignature);
         }
 

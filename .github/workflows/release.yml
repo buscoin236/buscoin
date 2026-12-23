@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.archive_os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_os: linux-x86_64
+            ext: ""
+            archive_kind: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_os: macos-arm64
+            ext: ""
+            archive_kind: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_os: windows-x86_64
+            ext: ".exe"
+            archive_kind: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release -p buscoin-node -p buscoin-cli --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: matrix.archive_kind == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="buscoin-${GITHUB_REF_NAME}-${{ matrix.archive_os }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/buscoin-node" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/buscoin-cli" "$STAGE/"
+          cp README.md LICENSE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package Windows archive
+        if: matrix.archive_kind == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "buscoin-${env:GITHUB_REF_NAME}-${{ matrix.archive_os }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/buscoin-node.exe" $stage
+          Copy-Item "target/${{ matrix.target }}/release/buscoin-cli.exe" $stage
+          Copy-Item "README.md", "LICENSE" $stage
+          Compress-Archive -Path $stage -DestinationPath "${stage}.zip" -Force
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.archive_os }}
+          path: buscoin-*.*
+
+  publish:
+    name: Publish Release & SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum buscoin-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/buscoin-*
+            dist/SHA256SUMS.txt

@@ -322,3 +322,103 @@ fn crash_persistence_reopen_preserves_tip_balances_nonces_and_smt() {
         &proof.proof
     ));
 }
+
+#[test]
+fn atomic_tx_index_across_reorgs_and_explorer_queries() {
+    use buscoin_storage::BlockId;
+
+    let tmp = TempDb::new("tx_index_reorg");
+    let store = ChainStore::open(&tmp.path).unwrap();
+
+    let alice = key(40);
+    let bob = key(41);
+    let carol = key(42);
+    let genesis = store.ensure_genesis(alice.address()).unwrap();
+
+    // Common base block #1 so Alice and Bob both have funds before branching.
+    let t1 = GENESIS_TIMESTAMP + TARGET_BLOCK_TIME_SECS;
+    let tx_fund_bob = signed_min_fee(&alice, bob.address(), 2 * STOPS_PER_BUS, 0);
+    let b1 = build_and_mine(
+        &store,
+        genesis,
+        bob.address(),
+        t1,
+        vec![tx_fund_bob.clone()],
+    );
+    let h1 = b1.hash();
+    store.submit_block(b1, t1).unwrap();
+
+    // Fork A #2 confirms tx_a (Alice -> Carol).
+    let ta2 = t1 + TARGET_BLOCK_TIME_SECS;
+    let tx_a = signed_min_fee(&alice, carol.address(), STOPS_PER_BUS, 1);
+    let tx_a_id = tx_a.tx_id();
+    let a2 = build_and_mine(&store, h1, alice.address(), ta2, vec![tx_a]);
+    let h_a2 = a2.hash();
+    store.submit_block(a2, ta2).unwrap();
+
+    let loc_a = store
+        .get_tx_location(&tx_a_id)
+        .unwrap()
+        .expect("tx_a must be indexed");
+    assert_eq!(loc_a.0, h_a2);
+    assert_eq!(loc_a.1, 2);
+    assert_eq!(loc_a.2, 0);
+
+    // Fork B #2 (side chain) and #3 (heavier!) confirms tx_b (Bob -> Carol) without tx_a.
+    let tb2 = t1 + TARGET_BLOCK_TIME_SECS + 1;
+    let tx_b = signed_min_fee(&bob, carol.address(), STOPS_PER_BUS, 0);
+    let tx_b_id = tx_b.tx_id();
+    let b2 = build_and_mine(&store, h1, bob.address(), tb2, vec![tx_b]);
+    let h_b2 = b2.hash();
+    store.submit_block(b2, tb2).unwrap();
+    // Before reorg completes, tx_a is still canonical and tx_b is NOT in canonical TX_INDEX.
+    assert!(store.get_tx_location(&tx_a_id).unwrap().is_some());
+    assert!(store.get_tx_location(&tx_b_id).unwrap().is_none());
+
+    let tb3 = tb2 + TARGET_BLOCK_TIME_SECS;
+    let b3 = build_and_mine(&store, h_b2, bob.address(), tb3, vec![]);
+    let h_b3 = b3.hash();
+    let outcome = store.submit_block(b3, tb3).unwrap();
+    assert!(matches!(
+        outcome,
+        SubmitOutcome::Reorged { new_height: 3, .. }
+    ));
+
+    // After reorg: tx_a MUST be removed from TX_INDEX; tx_b MUST be indexed on Fork B #2.
+    assert!(store.get_tx_location(&tx_a_id).unwrap().is_none());
+    let loc_b = store
+        .get_tx_location(&tx_b_id)
+        .unwrap()
+        .expect("tx_b must be indexed after reorg");
+    assert_eq!(loc_b.0, h_b2);
+    assert_eq!(loc_b.1, 2);
+    assert_eq!(loc_b.2, 0);
+    assert_eq!(loc_b.3.tx_id(), tx_b_id);
+
+    // Explorer read helpers: recent blocks (with pagination) & details by height/hash.
+    let recent = store.get_recent_headers(2, None).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].height, 3);
+    assert_eq!(recent[0].hash, h_b3);
+    assert_eq!(recent[1].height, 2);
+    assert_eq!(recent[1].hash, h_b2);
+
+    let older = store.get_recent_headers(10, Some(2)).unwrap();
+    assert_eq!(older.len(), 2);
+    assert_eq!(older[0].height, 1);
+    assert_eq!(older[1].height, 0);
+    assert!(store.get_recent_headers(10, Some(0)).unwrap().is_empty());
+
+    let by_h = store
+        .get_block_by_hash_or_height(BlockId::Height(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_h.hash, h_b2);
+    assert_eq!(by_h.tx_count, 1);
+    let by_hash = store
+        .get_block_by_hash_or_height(BlockId::Hash(h_b3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_hash.header.height, 3);
+    store.verify_smt_integrity().unwrap();
+}

@@ -1,8 +1,8 @@
 use crate::params::{
-    block_reward, GENESIS_MINER, GENESIS_TIMESTAMP, MAX_BLOCK_BYTES, MAX_TARGET_BYTES,
-    MAX_TXS_PER_BLOCK, MAX_TX_BYTES, MIN_FEE_PER_BYTE, PROTOCOL_VERSION,
+    block_reward, Network, GENESIS_MINER, MAX_BLOCK_BYTES, MAX_TXS_PER_BLOCK, MAX_TX_BYTES,
+    MIN_FEE_PER_BYTE, PROTOCOL_VERSION,
 };
-use crate::pow::{meets_target, mine_header};
+use crate::pow::{meets_target_for_network, mine_header_for_network};
 use crate::smt::{InMemorySmtStore, SmtError, SmtWriteStore, SparseMerkleTree};
 use crate::types::{compute_tx_root, AccountState, Address, Block, BlockHeader, Hash, Transaction};
 use serde::{Deserialize, Serialize};
@@ -75,8 +75,11 @@ pub struct BlockTransition {
     pub reward: u64,
 }
 
-/// Context-free checks runnable on any incoming block before touching account state.
-pub fn validate_block_structure(block: &Block) -> Result<(), ConsensusError> {
+/// Context-free checks runnable on any incoming block for `network` before touching account state.
+pub fn validate_block_structure_for_network(
+    block: &Block,
+    network: Network,
+) -> Result<(), ConsensusError> {
     if block.header.version != PROTOCOL_VERSION {
         return Err(ConsensusError::BadVersion);
     }
@@ -93,7 +96,7 @@ pub fn validate_block_structure(block: &Block) -> Result<(), ConsensusError> {
     if block.header.tx_root != compute_tx_root(&block.transactions) {
         return Err(ConsensusError::BadTxRoot);
     }
-    if !meets_target(&block.hash(), &block.header.target) {
+    if !meets_target_for_network(&block.hash(), &block.header.target, network) {
         return Err(ConsensusError::InvalidPoW);
     }
     for tx in &block.transactions {
@@ -114,21 +117,26 @@ pub fn validate_block_structure(block: &Block) -> Result<(), ConsensusError> {
                 got: tx.fee,
             });
         }
-        if !tx.verify_signature() {
+        if !tx.verify_signature_for_network(network) {
             return Err(ConsensusError::InvalidSignature);
         }
     }
     Ok(())
 }
 
+/// Context-free checks for Devnet blocks.
+pub fn validate_block_structure(block: &Block) -> Result<(), ConsensusError> {
+    validate_block_structure_for_network(block, Network::Devnet)
+}
+
 /// Pure deterministic $O(k \log N)$ state transition using lazy account lookup and an SMT store.
-/// Applies only touched accounts to `smt_store` and computes the canonical 256-bit SMT `state_root`.
-pub fn execute_block_txs<A: AccountLookup, S: SmtWriteStore>(
+pub fn execute_block_txs_for_network<A: AccountLookup, S: SmtWriteStore>(
     accounts: &A,
     smt_store: &mut S,
     emitted_before: u64,
     miner: Address,
     txs: &[Transaction],
+    network: Network,
 ) -> Result<BlockTransition, ConsensusError> {
     let mut working: BTreeMap<Address, AccountState> = BTreeMap::new();
     let mut touched_before: BTreeMap<Address, Option<AccountState>> = BTreeMap::new();
@@ -150,7 +158,7 @@ pub fn execute_block_txs<A: AccountLookup, S: SmtWriteStore>(
         if tx.amount == 0 {
             return Err(ConsensusError::ZeroAmount);
         }
-        if !tx.verify_signature() {
+        if !tx.verify_signature_for_network(network) {
             return Err(ConsensusError::InvalidSignature);
         }
 
@@ -231,21 +239,57 @@ pub fn execute_block_txs<A: AccountLookup, S: SmtWriteStore>(
     })
 }
 
-/// Builds the deterministic v1.0 Genesis block for `genesis_miner` using the canonical SMT.
-pub fn genesis_block_with_miner(genesis_miner: Address) -> (Block, BlockTransition) {
+/// Devnet wrapper for `execute_block_txs_for_network`.
+pub fn execute_block_txs<A: AccountLookup, S: SmtWriteStore>(
+    accounts: &A,
+    smt_store: &mut S,
+    emitted_before: u64,
+    miner: Address,
+    txs: &[Transaction],
+) -> Result<BlockTransition, ConsensusError> {
+    execute_block_txs_for_network(
+        accounts,
+        smt_store,
+        emitted_before,
+        miner,
+        txs,
+        Network::Devnet,
+    )
+}
+
+/// Builds the deterministic v1.0 Genesis block for `network` and `genesis_miner`.
+/// Uses the pre-mined hardcoded `genesis_nonce` when `genesis_miner == network.params().genesis_miner`
+/// and it satisfies PoW, returning in <1ms.
+pub fn genesis_block_with_miner_for_network(
+    network: Network,
+    genesis_miner: Address,
+) -> (Block, BlockTransition) {
+    let params = network.params();
     let empty: BTreeMap<Address, AccountState> = BTreeMap::new();
     let mut mem_smt = InMemorySmtStore::new();
-    let transition = execute_block_txs(&empty, &mut mem_smt, 0, genesis_miner, &[])
-        .expect("genesis state transition must succeed");
-    let header = mine_header(BlockHeader::new_template(
+    let transition =
+        execute_block_txs_for_network(&empty, &mut mem_smt, 0, genesis_miner, &[], network)
+            .expect("genesis state transition must succeed");
+    let mut template = BlockHeader::new_template(
         0,
-        GENESIS_TIMESTAMP,
+        params.genesis_timestamp,
         [0u8; 32],
         compute_tx_root(&[]),
         transition.state_root,
         genesis_miner,
-        MAX_TARGET_BYTES,
-    ));
+        params.initial_target_bytes,
+    );
+    let header = match params.genesis_nonce {
+        Some(nonce) if genesis_miner == params.genesis_miner => {
+            template.nonce = nonce;
+            if meets_target_for_network(&template.hash(), &template.target, network) {
+                template
+            } else {
+                mine_header_for_network(template, network)
+            }
+        }
+        _ => mine_header_for_network(template, network),
+    };
     let block = Block {
         header,
         transactions: vec![],
@@ -253,7 +297,17 @@ pub fn genesis_block_with_miner(genesis_miner: Address) -> (Block, BlockTransiti
     (block, transition)
 }
 
-/// Builds the canonical v1.0 Genesis block with `GENESIS_MINER`.
+/// Builds the canonical v1.0 Genesis block for `network`.
+pub fn genesis_block_for_network(network: Network) -> Block {
+    genesis_block_with_miner_for_network(network, network.params().genesis_miner).0
+}
+
+/// Builds the deterministic v1.0 Devnet Genesis block for `genesis_miner`.
+pub fn genesis_block_with_miner(genesis_miner: Address) -> (Block, BlockTransition) {
+    genesis_block_with_miner_for_network(Network::Devnet, genesis_miner)
+}
+
+/// Builds the canonical v1.0 Devnet Genesis block with `GENESIS_MINER`.
 pub fn genesis_block() -> Block {
-    genesis_block_with_miner(GENESIS_MINER).0
+    genesis_block_with_miner_for_network(Network::Devnet, GENESIS_MINER).0
 }

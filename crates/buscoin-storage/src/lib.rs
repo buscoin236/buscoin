@@ -1,11 +1,9 @@
 use buscoin_core::consensus::{
-    execute_block_txs, genesis_block_with_miner, validate_block_structure, AccountLookup,
-    ConsensusError, UndoLog,
+    execute_block_txs_for_network, genesis_block_with_miner_for_network,
+    validate_block_structure_for_network, AccountLookup, ConsensusError, UndoLog,
 };
-use buscoin_core::params::{
-    block_reward, GENESIS_MINER, LWMA_WINDOW, MAX_FUTURE_DRIFT_SECS, MTP_WINDOW,
-};
-use buscoin_core::pow::{block_work, lwma_next_target, median_time_past};
+use buscoin_core::params::{block_reward, Network, LWMA_WINDOW, MAX_FUTURE_DRIFT_SECS, MTP_WINDOW};
+use buscoin_core::pow::{block_work, lwma_next_target_for_network, median_time_past};
 use buscoin_core::smt::{
     compute_smt_root, OverlaySmtStore, SmtError, SmtNode, SmtNodeKey, SmtProof, SmtReadStore,
     SparseMerkleTree,
@@ -26,9 +24,13 @@ const CANONICAL: TableDefinition<u64, &[u8]> = TableDefinition::new("canonical")
 const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 const SMT_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("smt_nodes");
 const UNDO_LOGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("undo_logs");
+const TX_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_index");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 const KEY_CHAIN_TIP: &str = "chain_tip";
+const KEY_NETWORK: &str = "network";
+
+pub const MAX_RECENT_BLOCKS_LIMIT: usize = 100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockMeta {
@@ -36,6 +38,41 @@ pub struct BlockMeta {
     pub prev_hash: Hash,
     pub cumulative_work: [u8; 32], // Big-endian U256
     pub emitted_supply: u64,       // Total minted stops up to and including this block
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TxLocation {
+    block_hash: Hash,
+    height: u64,
+    tx_index: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BlockId {
+    Height(u64),
+    Hash(Hash),
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockSummary {
+    pub height: u64,
+    pub hash: Hash,
+    pub header: BlockHeader,
+    pub tx_count: usize,
+    pub reward: u64,
+    pub cumulative_work: [u8; 32],
+    pub emitted_supply: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockDetails {
+    pub hash: Hash,
+    pub header: BlockHeader,
+    pub tx_count: usize,
+    pub reward: u64,
+    pub cumulative_work: [u8; 32],
+    pub emitted_supply: u64,
+    pub transactions: Vec<Transaction>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +130,8 @@ pub enum StorageError {
     UnknownParent,
     #[error("chain is not initialized with genesis")]
     NotInitialized,
+    #[error("network mismatch: database is '{expected}', opened as '{got}'")]
+    NetworkMismatch { expected: String, got: String },
 }
 
 macro_rules! impl_boxed_from {
@@ -184,10 +223,15 @@ impl<T: ReadableTable<&'static [u8], &'static [u8]>> SmtReadStore for TableSmtRe
 
 pub struct ChainStore {
     db: Database,
+    network: Network,
 }
 
 impl ChainStore {
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+    /// Opens (or creates) a `ChainStore` bound to `network`.
+    pub fn open_for_network<P: AsRef<Path>>(
+        path: P,
+        network: Network,
+    ) -> Result<Self, StorageError> {
         let db = Database::create(path)?;
         let wtx = db.begin_write()?;
         {
@@ -197,15 +241,40 @@ impl ChainStore {
             let _ = wtx.open_table(ACCOUNTS)?;
             let _ = wtx.open_table(SMT_NODES)?;
             let _ = wtx.open_table(UNDO_LOGS)?;
-            let _ = wtx.open_table(META)?;
+            let _ = wtx.open_table(TX_INDEX)?;
+            let existing_net = {
+                let meta_kv = wtx.open_table(META)?;
+                let val = meta_kv
+                    .get(KEY_NETWORK)?
+                    .map(|v| String::from_utf8_lossy(v.value()).to_string());
+                drop(meta_kv);
+                val
+            };
+            if let Some(expected) = existing_net {
+                if expected != network.as_str() {
+                    return Err(StorageError::NetworkMismatch {
+                        expected,
+                        got: network.as_str().to_string(),
+                    });
+                }
+            }
         }
         wtx.commit()?;
-        Ok(Self { db })
+        Ok(Self { db, network })
     }
 
-    /// Initializes deterministic Genesis with `GENESIS_MINER` if the database is empty.
+    /// Opens (or creates) a Devnet `ChainStore`.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+        Self::open_for_network(path, Network::Devnet)
+    }
+
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Initializes deterministic Genesis with `self.network.params().genesis_miner` if empty.
     pub fn ensure_default_genesis(&self) -> Result<Hash, StorageError> {
-        self.ensure_genesis(GENESIS_MINER)
+        self.ensure_genesis(self.network.params().genesis_miner)
     }
 
     /// Initializes deterministic Genesis if the database is empty.
@@ -214,7 +283,7 @@ impl ChainStore {
             return Ok(tip);
         }
 
-        let (genesis, _) = genesis_block_with_miner(genesis_miner);
+        let (genesis, _) = genesis_block_with_miner_for_network(self.network, genesis_miner);
         let hash = genesis.hash();
         let work = block_work(&genesis.header.target).to_be_bytes::<32>();
 
@@ -225,8 +294,14 @@ impl ChainStore {
             let smt_changes = {
                 let smt_reader = TableSmtRead(&smt_tbl);
                 let mut overlay = OverlaySmtStore::new(&smt_reader);
-                let transition =
-                    execute_block_txs(&empty_accts, &mut overlay, 0, genesis_miner, &[])?;
+                let transition = execute_block_txs_for_network(
+                    &empty_accts,
+                    &mut overlay,
+                    0,
+                    genesis_miner,
+                    &[],
+                    self.network,
+                )?;
                 if transition.state_root != genesis.header.state_root {
                     return Err(ConsensusError::BadStateRoot.into());
                 }
@@ -249,8 +324,9 @@ impl ChainStore {
                 wtx.open_table(BLOCK_META)?
                     .insert(hash.as_slice(), bincode::serialize(&meta)?.as_slice())?;
                 wtx.open_table(CANONICAL)?.insert(0u64, hash.as_slice())?;
-                wtx.open_table(META)?
-                    .insert(KEY_CHAIN_TIP, hash.as_slice())?;
+                let mut meta_kv = wtx.open_table(META)?;
+                meta_kv.insert(KEY_CHAIN_TIP, hash.as_slice())?;
+                meta_kv.insert(KEY_NETWORK, self.network.as_str().as_bytes())?;
 
                 overlay.into_changes()
             };
@@ -296,6 +372,15 @@ impl ChainStore {
         Ok((tip, meta))
     }
 
+    pub fn get_block_meta(&self, hash: &Hash) -> Result<Option<BlockMeta>, StorageError> {
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(BLOCK_META)?;
+        match table.get(hash.as_slice())? {
+            Some(v) => Ok(Some(bincode::deserialize(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn has_block(&self, hash: &Hash) -> Result<bool, StorageError> {
         let rtx = self.db.begin_read()?;
         let table = rtx.open_table(BLOCKS)?;
@@ -306,6 +391,156 @@ impl ChainStore {
         let rtx = self.db.begin_read()?;
         let table = rtx.open_table(CANONICAL)?;
         Ok(table.get(height)?.map(|v| to_hash(v.value())))
+    }
+
+    /// Returns up to `limit` (capped at 100) recent canonical block summaries, ordered newest -> oldest.
+    pub fn get_recent_headers(
+        &self,
+        limit: usize,
+        before_height: Option<u64>,
+    ) -> Result<Vec<BlockSummary>, StorageError> {
+        let capped = limit.min(MAX_RECENT_BLOCKS_LIMIT);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+
+        let rtx = self.db.begin_read()?;
+        let meta_kv = rtx.open_table(META)?;
+        let tip = to_hash(
+            meta_kv
+                .get(KEY_CHAIN_TIP)?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        );
+        let meta_tbl = rtx.open_table(BLOCK_META)?;
+        let tip_meta: BlockMeta = bincode::deserialize(
+            meta_tbl
+                .get(tip.as_slice())?
+                .ok_or(StorageError::NotInitialized)?
+                .value(),
+        )?;
+
+        let mut height = match before_height {
+            Some(0) => return Ok(Vec::new()),
+            Some(h) => (h - 1).min(tip_meta.height),
+            None => tip_meta.height,
+        };
+
+        let canonical = rtx.open_table(CANONICAL)?;
+        let blocks = rtx.open_table(BLOCKS)?;
+        let mut out = Vec::with_capacity(capped);
+
+        while out.len() < capped {
+            let Some(raw_hash) = canonical.get(height)? else {
+                break;
+            };
+            let hash = to_hash(raw_hash.value());
+            let Some(raw_blk) = blocks.get(hash.as_slice())? else {
+                break;
+            };
+            let Some(raw_meta) = meta_tbl.get(hash.as_slice())? else {
+                break;
+            };
+            let blk: Block = bincode::deserialize(raw_blk.value())?;
+            let meta: BlockMeta = bincode::deserialize(raw_meta.value())?;
+            let emitted_before = if meta.height == 0 {
+                0
+            } else {
+                meta_tbl
+                    .get(meta.prev_hash.as_slice())?
+                    .map(|raw| {
+                        bincode::deserialize::<BlockMeta>(raw.value()).map(|m| m.emitted_supply)
+                    })
+                    .transpose()?
+                    .unwrap_or(0)
+            };
+
+            out.push(BlockSummary {
+                height: meta.height,
+                hash,
+                header: blk.header,
+                tx_count: blk.transactions.len(),
+                reward: block_reward(emitted_before),
+                cumulative_work: meta.cumulative_work,
+                emitted_supply: meta.emitted_supply,
+            });
+
+            if height == 0 {
+                break;
+            }
+            height -= 1;
+        }
+
+        Ok(out)
+    }
+
+    /// Looks up a block and its metadata by canonical height or block hash.
+    pub fn get_block_by_hash_or_height(
+        &self,
+        id: BlockId,
+    ) -> Result<Option<BlockDetails>, StorageError> {
+        let rtx = self.db.begin_read()?;
+        let canonical = rtx.open_table(CANONICAL)?;
+        let hash = match id {
+            BlockId::Height(h) => match canonical.get(h)? {
+                Some(raw) => to_hash(raw.value()),
+                None => return Ok(None),
+            },
+            BlockId::Hash(h) => h,
+        };
+
+        let blocks = rtx.open_table(BLOCKS)?;
+        let Some(raw_blk) = blocks.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+        let meta_tbl = rtx.open_table(BLOCK_META)?;
+        let Some(raw_meta) = meta_tbl.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+
+        let blk: Block = bincode::deserialize(raw_blk.value())?;
+        let meta: BlockMeta = bincode::deserialize(raw_meta.value())?;
+        let emitted_before = if meta.height == 0 {
+            0
+        } else {
+            meta_tbl
+                .get(meta.prev_hash.as_slice())?
+                .map(|raw| bincode::deserialize::<BlockMeta>(raw.value()).map(|m| m.emitted_supply))
+                .transpose()?
+                .unwrap_or(0)
+        };
+
+        Ok(Some(BlockDetails {
+            hash,
+            header: blk.header,
+            tx_count: blk.transactions.len(),
+            reward: block_reward(emitted_before),
+            cumulative_work: meta.cumulative_work,
+            emitted_supply: meta.emitted_supply,
+            transactions: blk.transactions,
+        }))
+    }
+
+    /// Looks up a confirmed transaction in the canonical chain via `TX_INDEX`.
+    pub fn get_tx_location(
+        &self,
+        txid: &[u8; 32],
+    ) -> Result<Option<(Hash, u64, u32, Transaction)>, StorageError> {
+        let rtx = self.db.begin_read()?;
+        let tx_idx = rtx.open_table(TX_INDEX)?;
+        let Some(raw_loc) = tx_idx.get(txid.as_slice())? else {
+            return Ok(None);
+        };
+        let loc: TxLocation = bincode::deserialize(raw_loc.value())?;
+        let blocks = rtx.open_table(BLOCKS)?;
+        let Some(raw_blk) = blocks.get(loc.block_hash.as_slice())? else {
+            return Ok(None);
+        };
+        let blk: Block = bincode::deserialize(raw_blk.value())?;
+        let Some(tx) = blk.transactions.get(loc.tx_index as usize).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some((loc.block_hash, loc.height, loc.tx_index, tx)))
     }
 
     /// Builds a block locator: top 10 consecutive canonical hashes, then exponentially
@@ -564,7 +799,7 @@ impl ChainStore {
         )?;
 
         let ancestors = load_ancestor_headers(&blocks_tbl, parent_hash, LWMA_WINDOW + 1)?;
-        let target = lwma_next_target(&ancestors);
+        let target = lwma_next_target_for_network(&ancestors, self.network);
         let next_height = parent.header.height + 1;
 
         let accts_tbl = rtx.open_table(ACCOUNTS)?;
@@ -658,12 +893,13 @@ impl ChainStore {
                         .ok_or(StorageError::UnknownParent)?
                         .value(),
                 )?;
-                let tr = execute_block_txs(
+                let tr = execute_block_txs_for_network(
                     &acct_overlay,
                     &mut smt_overlay,
                     prev_m.emitted_supply,
                     blk.header.miner,
                     &blk.transactions,
+                    self.network,
                 )?;
                 for (addr, st) in tr.modified_accounts {
                     acct_overlay.set(addr, Some(st));
@@ -671,12 +907,13 @@ impl ChainStore {
             }
         }
 
-        let transition = execute_block_txs(
+        let transition = execute_block_txs_for_network(
             &acct_overlay,
             &mut smt_overlay,
             parent_meta.emitted_supply,
             miner,
             &txs,
+            self.network,
         )?;
         let tx_root = compute_tx_root(&txs);
 
@@ -696,7 +933,7 @@ impl ChainStore {
 
     /// Validates, persists, and automatically executes heaviest-chain reorgs atomically.
     pub fn submit_block(&self, block: Block, now_unix: u64) -> Result<SubmitOutcome, StorageError> {
-        validate_block_structure(&block)?;
+        validate_block_structure_for_network(&block, self.network)?;
         let block_hash = block.hash();
 
         let wtx = self.db.begin_write()?;
@@ -737,7 +974,7 @@ impl ChainStore {
                 return Err(ConsensusError::TimestampTooFuture.into());
             }
 
-            let expected_target = lwma_next_target(&ancestors);
+            let expected_target = lwma_next_target_for_network(&ancestors, self.network);
             if block.header.target != expected_target {
                 return Err(ConsensusError::BadTarget.into());
             }
@@ -786,7 +1023,7 @@ impl ChainStore {
 
             if block.header.prev_hash == current_tip {
                 let applied_tx_ids = block.transactions.iter().map(Transaction::tx_id).collect();
-                apply_canonical_block(&wtx, &block, parent_meta.emitted_supply)?;
+                apply_canonical_block(&wtx, &block, parent_meta.emitted_supply, self.network)?;
                 SubmitOutcome::ExtendedCanonical {
                     height: block.header.height,
                     hash: block_hash,
@@ -794,7 +1031,7 @@ impl ChainStore {
                 }
             } else if new_work > tip_work {
                 let (reverted, applied, reverted_txs, applied_tx_ids) =
-                    reorg_to(&wtx, current_tip, block_hash)?;
+                    reorg_to(&wtx, current_tip, block_hash, self.network)?;
                 SubmitOutcome::Reorged {
                     new_height: block.header.height,
                     new_tip: block_hash,
@@ -820,6 +1057,7 @@ fn apply_canonical_block(
     wtx: &WriteTransaction,
     block: &Block,
     emitted_before: u64,
+    network: Network,
 ) -> Result<(), StorageError> {
     let mut accts_tbl = wtx.open_table(ACCOUNTS)?;
     let mut smt_tbl = wtx.open_table(SMT_NODES)?;
@@ -828,12 +1066,13 @@ fn apply_canonical_block(
         let acct_lookup = TableAccountLookup(&accts_tbl);
         let smt_reader = TableSmtRead(&smt_tbl);
         let mut smt_overlay = OverlaySmtStore::new(&smt_reader);
-        let tr = execute_block_txs(
+        let tr = execute_block_txs_for_network(
             &acct_lookup,
             &mut smt_overlay,
             emitted_before,
             block.header.miner,
             &block.transactions,
+            network,
         )?;
         if tr.state_root != block.header.state_root {
             return Err(ConsensusError::BadStateRoot.into());
@@ -853,6 +1092,16 @@ fn apply_canonical_block(
     )?;
     wtx.open_table(CANONICAL)?
         .insert(block.header.height, hash.as_slice())?;
+    let mut tx_idx_tbl = wtx.open_table(TX_INDEX)?;
+    for (idx, tx) in block.transactions.iter().enumerate() {
+        let loc = TxLocation {
+            block_hash: hash,
+            height: block.header.height,
+            tx_index: idx as u32,
+        };
+        tx_idx_tbl.insert(tx.tx_id().as_slice(), bincode::serialize(&loc)?.as_slice())?;
+    }
+    drop(tx_idx_tbl);
     wtx.open_table(META)?
         .insert(KEY_CHAIN_TIP, hash.as_slice())?;
     Ok(())
@@ -862,6 +1111,7 @@ fn reorg_to(
     wtx: &WriteTransaction,
     old_tip: Hash,
     new_tip: Hash,
+    network: Network,
 ) -> Result<(usize, usize, Vec<Transaction>, Vec<Hash>), StorageError> {
     let meta_tbl = wtx.open_table(BLOCK_META)?;
     let mut a = old_tip;
@@ -934,6 +1184,11 @@ fn reorg_to(
             drop(tbl);
             val
         };
+        let mut tx_idx_tbl = wtx.open_table(TX_INDEX)?;
+        for tx in &block.transactions {
+            tx_idx_tbl.remove(tx.tx_id().as_slice())?;
+        }
+        drop(tx_idx_tbl);
         reverted_txs.extend(block.transactions);
     }
 
@@ -976,7 +1231,7 @@ fn reorg_to(
         wtx.open_table(CANONICAL)?.remove(*height)?;
     }
 
-    // 2. Apply new branch from LCA upward (oldest -> newest).
+    // 2. Apply new branch from LCA upward (oldest -> newest), rebuilding TX_INDEX atomically.
     to_apply.reverse();
     let mut applied_tx_ids = Vec::new();
     for hash in &to_apply {
@@ -1002,7 +1257,7 @@ fn reorg_to(
             parent_meta.emitted_supply
         };
         applied_tx_ids.extend(block.transactions.iter().map(Transaction::tx_id));
-        apply_canonical_block(wtx, &block, emitted_before)?;
+        apply_canonical_block(wtx, &block, emitted_before, network)?;
     }
 
     Ok((
