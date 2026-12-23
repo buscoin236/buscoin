@@ -3,8 +3,7 @@ use crate::miner::mine_parallel;
 use crate::p2p::noise::{accept_noise, connect_noise, generate_static_keypair, NoiseTransport};
 use crate::p2p::peer::{
     perform_hello_handshake, spawn_peer_io, HandshakeError, LocalHello, PeerHello, PeerId,
-    BAN_THRESHOLD, HANDSHAKE_TIMEOUT, PENALTY_INVALID_BLOCK, PENALTY_INVALID_TX,
-    PENALTY_MALFORMED,
+    BAN_THRESHOLD, HANDSHAKE_TIMEOUT, PENALTY_INVALID_BLOCK, PENALTY_INVALID_TX, PENALTY_MALFORMED,
 };
 use crate::p2p::protocol::NetMessage;
 use buscoin_core::consensus::{validate_block_structure, ConsensusError};
@@ -558,12 +557,8 @@ impl ChainActor {
                     transport,
                     reply,
                 } => {
-                    let res = self.handle_peer_connected(
-                        remote_addr,
-                        hello,
-                        remote_static,
-                        transport,
-                    );
+                    let res =
+                        self.handle_peer_connected(remote_addr, hello, remote_static, transport);
                     if let Some(r) = reply {
                         let _ = r.send(res);
                     }
@@ -623,10 +618,13 @@ impl ChainActor {
                     let _ = reply.send(self.store.get_block(&hash).map_err(NodeError::from));
                 }
                 ActorMsg::GetBlockByHeight { height, reply } => {
-                    let res = self.store.canonical_hash_at(height).and_then(|opt| match opt {
-                        Some(h) => self.store.get_block(&h),
-                        None => Ok(None),
-                    });
+                    let res = self
+                        .store
+                        .canonical_hash_at(height)
+                        .and_then(|opt| match opt {
+                            Some(h) => self.store.get_block(&h),
+                            None => Ok(None),
+                        });
                     let _ = reply.send(res.map_err(NodeError::from));
                 }
                 ActorMsg::GetTipHeader { reply } => {
@@ -721,7 +719,10 @@ impl ChainActor {
         reply: oneshot::Sender<Result<(), NodeError>>,
     ) {
         if self.is_ip_banned(addr.ip()) {
-            let _ = reply.send(Err(NodeError::Network(format!("IP {} is banned", addr.ip()))));
+            let _ = reply.send(Err(NodeError::Network(format!(
+                "IP {} is banned",
+                addr.ip()
+            ))));
             return;
         }
         let Ok(local) = self.local_hello() else {
@@ -765,9 +766,8 @@ impl ChainActor {
                     let _ = reply.send(Err(NodeError::Network(err)));
                 }
                 Err(_) => {
-                    let _ = reply.send(Err(NodeError::Network(
-                        HandshakeError::Timeout.to_string(),
-                    )));
+                    let _ =
+                        reply.send(Err(NodeError::Network(HandshakeError::Timeout.to_string())));
                 }
             }
         });
@@ -966,11 +966,7 @@ impl ChainActor {
         }
     }
 
-    fn process_tx(
-        &mut self,
-        tx: Transaction,
-        source: Option<PeerId>,
-    ) -> Result<Hash, NodeError> {
+    fn process_tx(&mut self, tx: Transaction, source: Option<PeerId>) -> Result<Hash, NodeError> {
         let tx_id = tx.tx_id();
         if source.is_some() && self.seen_txs.contains(&tx_id) {
             return Err(NodeError::Mempool(MempoolError::DuplicateTx));
@@ -1134,11 +1130,17 @@ impl ChainActor {
         let tip_hdr = self.store.tip_header()?;
         let parent_hash = tip_hdr.hash();
         let timestamp = unix_now().max(tip_hdr.timestamp.saturating_add(1));
-        let txs = self.mempool.select_for_block(MAX_TXS_PER_BLOCK, &self.store);
+        let txs = self
+            .mempool
+            .select_for_block(MAX_TXS_PER_BLOCK, &self.store);
         let base_state = self.store.snapshot_accounts()?;
-        Ok(self
-            .store
-            .build_block_template(parent_hash, miner_pubkey, timestamp, txs, &base_state)?)
+        Ok(self.store.build_block_template(
+            parent_hash,
+            miner_pubkey,
+            timestamp,
+            txs,
+            &base_state,
+        )?)
     }
 
     fn handle_mine_one_block(

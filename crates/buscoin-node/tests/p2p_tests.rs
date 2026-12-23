@@ -28,7 +28,8 @@ impl TempDb {
         let seq = NODE_DB_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         Self {
-            path: std::env::temp_dir().join(format!("buscoin_p2p5_{label}_{pid}_{nanos}_{seq}.redb")),
+            path: std::env::temp_dir()
+                .join(format!("buscoin_p2p5_{label}_{pid}_{nanos}_{seq}.redb")),
         }
     }
 }
@@ -116,18 +117,24 @@ async fn three_node_multihop_sync_and_tx_gossip_over_noise() {
     let tx = min_fee(&alice, bob.address(), 5 * STOPS_PER_BUS, 0);
     node_c.submit_tx(tx).await.unwrap();
 
-    wait_until("tx relayed to A mempool", Duration::from_secs(5), || async {
-        node_a.mempool_len().await.unwrap() == 1
-    })
+    wait_until(
+        "tx relayed to A mempool",
+        Duration::from_secs(5),
+        || async { node_a.mempool_len().await.unwrap() == 1 },
+    )
     .await;
 
     let tip3 = node_a.mine_one_block(miner_a.address()).await.unwrap();
 
-    wait_until("all 3 nodes converged on tip3", Duration::from_secs(5), || async {
-        node_a.tip_hash().await.unwrap() == tip3
-            && node_b.tip_hash().await.unwrap() == tip3
-            && node_c.tip_hash().await.unwrap() == tip3
-    })
+    wait_until(
+        "all 3 nodes converged on tip3",
+        Duration::from_secs(5),
+        || async {
+            node_a.tip_hash().await.unwrap() == tip3
+                && node_b.tip_hash().await.unwrap() == tip3
+                && node_c.tip_hash().await.unwrap() == tip3
+        },
+    )
     .await;
 
     let st_a = node_a.status().await.unwrap();
@@ -210,9 +217,11 @@ async fn network_partition_reorg_and_tx_resurrection() {
     assert_eq!(node_a.account(bob.address()).await.unwrap().balance, 0);
 
     node_c.connect_peer(node_b.listen_addr).await.unwrap();
-    wait_until("C reorged onto height 6", Duration::from_secs(5), || async {
-        node_c.tip_hash().await.unwrap() == tip6
-    })
+    wait_until(
+        "C reorged onto height 6",
+        Duration::from_secs(5),
+        || async { node_c.tip_hash().await.unwrap() == tip6 },
+    )
     .await;
     assert_eq!(node_c.account(bob.address()).await.unwrap().balance, 0);
 
@@ -224,11 +233,15 @@ async fn network_partition_reorg_and_tx_resurrection() {
     .await;
 
     let tip7 = node_a.mine_one_block(miner_a.address()).await.unwrap();
-    wait_until("all 3 nodes converged on tip7", Duration::from_secs(5), || async {
-        node_a.tip_hash().await.unwrap() == tip7
-            && node_b.tip_hash().await.unwrap() == tip7
-            && node_c.tip_hash().await.unwrap() == tip7
-    })
+    wait_until(
+        "all 3 nodes converged on tip7",
+        Duration::from_secs(5),
+        || async {
+            node_a.tip_hash().await.unwrap() == tip7
+                && node_b.tip_hash().await.unwrap() == tip7
+                && node_c.tip_hash().await.unwrap() == tip7
+        },
+    )
     .await;
 
     let st_a = node_a.status().await.unwrap();
@@ -292,10 +305,7 @@ async fn adversarial_peer_defense_over_noise_and_plaintext() {
 
     // (b) Noise_XX handshake succeeds, then mismatched genesis_hash / chain_id Hello is rejected.
     let rogue_kp = generate_static_keypair().unwrap();
-    for (bad_chain_id, bad_genesis) in [
-        (CHAIN_ID, [0xAA; 32]),
-        (CHAIN_ID ^ 0xFF, genesis_hash),
-    ] {
+    for (bad_chain_id, bad_genesis) in [(CHAIN_ID, [0xAA; 32]), (CHAIN_ID ^ 0xFF, genesis_hash)] {
         let stream = TcpStream::connect(node.listen_addr).await.unwrap();
         let (mut transport, _) = connect_noise(stream, &rogue_kp.private).await.unwrap();
         send_msg(
@@ -364,12 +374,16 @@ async fn adversarial_peer_defense_over_noise_and_plaintext() {
             .unwrap();
 
         wait_until("rogue peer banned", Duration::from_secs(5), || async {
-            node.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)).await.unwrap()
+            node.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap()
         })
         .await;
-        wait_until("rogue peer disconnected", Duration::from_secs(5), || async {
-            node.status().await.unwrap().peer_count == 0
-        })
+        wait_until(
+            "rogue peer disconnected",
+            Duration::from_secs(5),
+            || async { node.status().await.unwrap().peer_count == 0 },
+        )
         .await;
     }
 

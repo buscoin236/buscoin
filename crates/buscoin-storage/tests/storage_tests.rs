@@ -172,7 +172,14 @@ fn valid_heavier_fork_reorg_preserves_emitted_supply_invariant() {
         std::slice::from_ref(&tx_b1),
     )
     .unwrap();
-    let blk_b1 = build_and_mine(&store, genesis, miner_b.address(), tb1, vec![tx_b1], &state0);
+    let blk_b1 = build_and_mine(
+        &store,
+        genesis,
+        miner_b.address(),
+        tb1,
+        vec![tx_b1],
+        &state0,
+    );
     let h_b1 = blk_b1.hash();
     assert!(matches!(
         store.submit_block(blk_b1, tb1).unwrap(),

@@ -1,9 +1,15 @@
 use crate::types::Address;
 use ed25519_dalek::{Signature, Signer as EdSigner, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as Fips204KeyGen, SerDes as Fips204SerDes, Signer as Fips204Signer, Verifier as Fips204Verifier};
+use fips204::traits::{
+    KeyGen as Fips204KeyGen, SerDes as Fips204SerDes, Signer as Fips204Signer,
+    Verifier as Fips204Verifier,
+};
 use fips205::slh_dsa_shake_128s;
-use fips205::traits::{KeyGen as Fips205KeyGen, SerDes as Fips205SerDes, Signer as Fips205Signer, Verifier as Fips205Verifier};
+use fips205::traits::{
+    KeyGen as Fips205KeyGen, SerDes as Fips205SerDes, Signer as Fips205Signer,
+    Verifier as Fips205Verifier,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 

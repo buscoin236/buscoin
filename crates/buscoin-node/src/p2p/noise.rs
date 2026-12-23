@@ -28,7 +28,10 @@ impl std::fmt::Display for NoiseError {
             Self::Snow(e) => write!(f, "noise crypto error: {e}"),
             Self::HandshakeFailed(s) => write!(f, "noise handshake failed: {s}"),
             Self::FrameTooLarge(n) => {
-                write!(f, "noise frame length {n} exceeds limit {MAX_P2P_FRAME_BYTES}")
+                write!(
+                    f,
+                    "noise frame length {n} exceeds limit {MAX_P2P_FRAME_BYTES}"
+                )
             }
             Self::MalformedChunk(s) => write!(f, "malformed noise chunk: {s}"),
             Self::NonceExhausted => write!(f, "noise transport nonce exhausted"),
@@ -253,7 +256,8 @@ impl NoiseReader {
             ));
         }
 
-        let total_len = u32::from_be_bytes([first_pt[0], first_pt[1], first_pt[2], first_pt[3]]) as usize;
+        let total_len =
+            u32::from_be_bytes([first_pt[0], first_pt[1], first_pt[2], first_pt[3]]) as usize;
         if total_len > MAX_P2P_FRAME_BYTES {
             return Err(NoiseError::FrameTooLarge(total_len));
         }
@@ -285,7 +289,10 @@ impl NoiseReader {
         Ok(Some(out))
     }
 
-    async fn read_decrypted_chunk(&mut self, allow_eof: bool) -> Result<Option<Vec<u8>>, NoiseError> {
+    async fn read_decrypted_chunk(
+        &mut self,
+        allow_eof: bool,
+    ) -> Result<Option<Vec<u8>>, NoiseError> {
         let mut len_buf = [0u8; 2];
         match self.rx.read_exact(&mut len_buf).await {
             Ok(_) => {}

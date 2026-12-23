@@ -31,7 +31,8 @@ impl TempPath {
         let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         Self {
-            path: std::env::temp_dir().join(format!("buscoin_e2e5_{label}_{pid}_{nanos}_{seq}.{ext}")),
+            path: std::env::temp_dir()
+                .join(format!("buscoin_e2e5_{label}_{pid}_{nanos}_{seq}.{ext}")),
         }
     }
 }
@@ -184,9 +185,13 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
     node_a.mine_one_block(alice_addr).await.unwrap();
     let tip2 = node_a.mine_one_block(bob_addr).await.unwrap();
 
-    wait_until("B and C synced to height 2", Duration::from_secs(5), || async {
-        node_b.tip_hash().await.unwrap() == tip2 && node_c.tip_hash().await.unwrap() == tip2
-    })
+    wait_until(
+        "B and C synced to height 2",
+        Duration::from_secs(5),
+        || async {
+            node_b.tip_hash().await.unwrap() == tip2 && node_c.tip_hash().await.unwrap() == tip2
+        },
+    )
     .await;
 
     // Query Node B /v1/info for U-236 emission metadata.
@@ -251,7 +256,10 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
     // so mining them into Block 3 forces multi-chunk Noise_XX framing across B and C!
     let bob_probe = Transaction::new_signed(&km_bob, carol_addr, STOPS_PER_BUS, 0, 0);
     let bob_sz = bob_probe.encoded_size();
-    assert!(bob_sz > 10_000, "expected ~13 KB VaultDualPq tx, got {bob_sz}");
+    assert!(
+        bob_sz > 10_000,
+        "expected ~13 KB VaultDualPq tx, got {bob_sz}"
+    );
     let bob_fee = (bob_sz as u64).saturating_mul(MIN_FEE_PER_BYTE);
     let mut bob_txs = Vec::new();
     for nonce in 0..5u64 {
@@ -300,9 +308,11 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
     );
 
     // Wait for all 6 txs to gossip B -> A, then mine Block 3 (> 70 KB block) on A.
-    wait_until("all 6 txs in A mempool", Duration::from_secs(10), || async {
-        node_a.mempool_len().await.unwrap() == 6
-    })
+    wait_until(
+        "all 6 txs in A mempool",
+        Duration::from_secs(10),
+        || async { node_a.mempool_len().await.unwrap() == 6 },
+    )
     .await;
 
     let tip3 = node_a.mine_one_block(miner_a).await.unwrap();
@@ -313,9 +323,11 @@ async fn e2e_three_node_noise_rpc_and_dual_tier_pq_offline_signing() {
         mined_blk.encoded_size()
     );
 
-    wait_until("C synced multi-chunk Block 3", Duration::from_secs(10), || async {
-        node_c.tip_hash().await.unwrap() == tip3
-    })
+    wait_until(
+        "C synced multi-chunk Block 3",
+        Duration::from_secs(10),
+        || async { node_c.tip_hash().await.unwrap() == tip3 },
+    )
     .await;
 
     // Verify Carol's confirmed balance on Node C = 6 BUS.

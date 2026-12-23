@@ -1,10 +1,14 @@
-use buscoin_core::consensus::{execute_block_txs, validate_block_structure, ConsensusError, UndoLog};
+use buscoin_core::consensus::{
+    execute_block_txs, validate_block_structure, ConsensusError, UndoLog,
+};
 use buscoin_core::params::{
     block_reward, GENESIS_MINER, GENESIS_TIMESTAMP, LWMA_WINDOW, MAX_FUTURE_DRIFT_SECS,
     MAX_TARGET_BYTES, MTP_WINDOW,
 };
 use buscoin_core::pow::{block_work, lwma_next_target, median_time_past, mine_header};
-use buscoin_core::types::{compute_tx_root, AccountState, Address, Block, BlockHeader, Hash, Transaction};
+use buscoin_core::types::{
+    compute_tx_root, AccountState, Address, Block, BlockHeader, Hash, Transaction,
+};
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
@@ -144,7 +148,8 @@ impl ChainStore {
             for (addr, acct) in &next_state {
                 accts.insert(addr.as_slice(), bincode::serialize(acct)?.as_slice())?;
             }
-            wtx.open_table(META)?.insert(KEY_CHAIN_TIP, hash.as_slice())?;
+            wtx.open_table(META)?
+                .insert(KEY_CHAIN_TIP, hash.as_slice())?;
         }
         wtx.commit()?;
         Ok(hash)
@@ -387,11 +392,7 @@ impl ChainStore {
     }
 
     /// Validates, persists, and automatically executes heaviest-chain reorgs atomically.
-    pub fn submit_block(
-        &self,
-        block: Block,
-        now_unix: u64,
-    ) -> Result<SubmitOutcome, StorageError> {
+    pub fn submit_block(&self, block: Block, now_unix: u64) -> Result<SubmitOutcome, StorageError> {
         validate_block_structure(&block)?;
         let block_hash = block.hash();
 
@@ -468,7 +469,10 @@ impl ChainStore {
             let tip_work = U256::from_be_bytes(tip_meta.cumulative_work);
 
             // Store the header-verified block first (rolled back if state validation fails).
-            blocks_tbl.insert(block_hash.as_slice(), bincode::serialize(&block)?.as_slice())?;
+            blocks_tbl.insert(
+                block_hash.as_slice(),
+                bincode::serialize(&block)?.as_slice(),
+            )?;
             meta_tbl.insert(
                 block_hash.as_slice(),
                 bincode::serialize(&new_meta)?.as_slice(),
@@ -535,7 +539,8 @@ fn apply_canonical_block(
         .insert(hash.as_slice(), bincode::serialize(&undo)?.as_slice())?;
     wtx.open_table(CANONICAL)?
         .insert(block.header.height, hash.as_slice())?;
-    wtx.open_table(META)?.insert(KEY_CHAIN_TIP, hash.as_slice())?;
+    wtx.open_table(META)?
+        .insert(KEY_CHAIN_TIP, hash.as_slice())?;
     Ok(())
 }
 
@@ -676,7 +681,12 @@ fn reorg_to(
         apply_canonical_block(wtx, &block, emitted_before)?;
     }
 
-    Ok((to_revert.len(), to_apply.len(), reverted_txs, applied_tx_ids))
+    Ok((
+        to_revert.len(),
+        to_apply.len(),
+        reverted_txs,
+        applied_tx_ids,
+    ))
 }
 
 fn load_ancestor_headers<T: ReadableTable<&'static [u8], &'static [u8]>>(

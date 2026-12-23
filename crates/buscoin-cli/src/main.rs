@@ -9,7 +9,10 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "buscoin-cli", about = "Bus Coin v1.0 quantum-hardened offline wallet and RPC client")]
+#[command(
+    name = "buscoin-cli",
+    about = "Bus Coin v1.0 quantum-hardened offline wallet and RPC client"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

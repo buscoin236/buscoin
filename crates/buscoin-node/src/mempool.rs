@@ -37,7 +37,9 @@ impl fmt::Display for MempoolError {
             Self::FeeTooLow { min, got } => {
                 write!(f, "fee too low for tx size: min {min}, got {got}")
             }
-            Self::InvalidSignature => write!(f, "invalid signature, pubkey commitment, or chain_id"),
+            Self::InvalidSignature => {
+                write!(f, "invalid signature, pubkey commitment, or chain_id")
+            }
             Self::DuplicateTx => write!(f, "duplicate transaction"),
             Self::NonceTooLow { expected, got } => {
                 write!(f, "nonce too low: confirmed {expected}, got {got}")

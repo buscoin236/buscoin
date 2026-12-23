@@ -1,11 +1,15 @@
 use buscoin_core::consensus::{execute_block_txs, validate_block_structure, ConsensusError};
-use buscoin_core::crypto::{derive_address, KeyMaterial, KeySeed, PublicKeyBundle, SignatureBundle};
+use buscoin_core::crypto::{
+    derive_address, KeyMaterial, KeySeed, PublicKeyBundle, SignatureBundle,
+};
 use buscoin_core::params::{
     block_reward, max_target, min_target, CHAIN_ID, LWMA_WINDOW, MAX_SUPPLY_STOPS,
     MAX_TARGET_BYTES, MIN_FEE_PER_BYTE, PROTOCOL_VERSION, STOPS_PER_BUS, TARGET_BLOCK_TIME_SECS,
     U236_HALF_LIFE_BLOCKS,
 };
-use buscoin_core::pow::{block_work, lwma_next_target, median_time_past, meets_target, mine_header};
+use buscoin_core::pow::{
+    block_work, lwma_next_target, median_time_past, meets_target, mine_header,
+};
 use buscoin_core::types::{
     compute_state_root, compute_tx_root, AccountState, Address, Block, BlockHeader, Transaction,
 };
@@ -86,14 +90,20 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
 
     // Flip 1 bit in Ed25519 signature -> FAILS.
     let mut bad_ed = std_tx.clone();
-    if let SignatureBundle::StandardHybrid { ref mut ed25519, .. } = bad_ed.signature {
+    if let SignatureBundle::StandardHybrid {
+        ref mut ed25519, ..
+    } = bad_ed.signature
+    {
         ed25519[0] ^= 0x01;
     }
     assert!(!bad_ed.verify_signature());
 
     // Flip 1 bit in ML-DSA-65 signature -> FAILS.
     let mut bad_ml = std_tx.clone();
-    if let SignatureBundle::StandardHybrid { ref mut mldsa65, .. } = bad_ml.signature {
+    if let SignatureBundle::StandardHybrid {
+        ref mut mldsa65, ..
+    } = bad_ml.signature
+    {
         mldsa65[10] ^= 0x01;
     }
     assert!(!bad_ml.verify_signature());
@@ -104,7 +114,10 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
 
     // Flip 1 bit in ML-DSA-65 signature -> FAILS.
     let mut bad_v_ml = vault_tx.clone();
-    if let SignatureBundle::VaultDualPq { ref mut mldsa65, .. } = bad_v_ml.signature {
+    if let SignatureBundle::VaultDualPq {
+        ref mut mldsa65, ..
+    } = bad_v_ml.signature
+    {
         mldsa65[5] ^= 0x01;
     }
     assert!(!bad_v_ml.verify_signature());
@@ -129,7 +142,10 @@ fn dual_tier_pq_signatures_and_tamper_resistance() {
 
     // 4. Wrong length PublicKeyBundle rejected cleanly.
     let mut bad_len = std_tx.clone();
-    if let PublicKeyBundle::StandardHybrid { ref mut mldsa65, .. } = bad_len.public_key {
+    if let PublicKeyBundle::StandardHybrid {
+        ref mut mldsa65, ..
+    } = bad_len.public_key
+    {
         mldsa65.pop();
     }
     assert!(!bad_len.verify_signature());
@@ -177,7 +193,8 @@ fn nonce_replay_rejected_within_and_across_blocks() {
     let state = state_with(&[(alice.address(), 10 * STOPS_PER_BUS, 0)]);
 
     let tx0 = signed_min_fee(&alice, bob.address(), STOPS_PER_BUS, 0);
-    let err = execute_block_txs(&state, 0, miner.address(), &[tx0.clone(), tx0.clone()]).unwrap_err();
+    let err =
+        execute_block_txs(&state, 0, miner.address(), &[tx0.clone(), tx0.clone()]).unwrap_err();
     assert!(matches!(
         err,
         ConsensusError::BadNonce {

@@ -326,7 +326,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("buscoin_ks2_{label}_{}_{nanos}.json", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "buscoin_ks2_{label}_{}_{nanos}.json",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -374,7 +377,10 @@ mod tests {
             {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "expected 0600 keystore permissions, got {mode:o}");
+                assert_eq!(
+                    mode, 0o600,
+                    "expected 0600 keystore permissions, got {mode:o}"
+                );
             }
             let loaded = Keystore::load(&path).unwrap();
             let loaded_km = loaded.decrypt_key_material(&pw).unwrap();

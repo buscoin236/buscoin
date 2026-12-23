@@ -67,7 +67,10 @@ impl std::fmt::Display for HandshakeError {
             Self::Protocol(e) => write!(f, "handshake protocol error: {e}"),
             Self::UnexpectedMessage => write!(f, "expected Hello message"),
             Self::VersionMismatch { expected, got } => {
-                write!(f, "protocol version mismatch: expected {expected}, got {got}")
+                write!(
+                    f,
+                    "protocol version mismatch: expected {expected}, got {got}"
+                )
             }
             Self::ChainIdMismatch { expected, got } => {
                 write!(f, "chain_id mismatch: expected {expected}, got {got}")

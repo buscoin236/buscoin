@@ -29,7 +29,8 @@ impl TempDb {
             .as_nanos();
         let seq = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("buscoin_m5_{label}_{pid}_{nanos}_{seq}.redb"));
+        let path =
+            std::env::temp_dir().join(format!("buscoin_m5_{label}_{pid}_{nanos}_{seq}.redb"));
         Self { path }
     }
 }
@@ -217,8 +218,7 @@ fn rbf_cumulative_balance_and_eviction() {
     assert!(mempool.contains(&a0_new_id));
 
     // Chained tx overspending cumulative balance fails.
-    let a1_overspend =
-        Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 10_000, 1);
+    let a1_overspend = Transaction::new_signed(&alice, bob.address(), 3 * STOPS_PER_BUS, 10_000, 1);
     assert!(matches!(
         mempool.insert(a1_overspend, &store),
         Err(MempoolError::InsufficientBalance { .. })

@@ -1,8 +1,8 @@
+use bech32::{Bech32, Bech32m, Hrp};
 use buscoin_core::address::{
     decode_address, encode_address, format_bus_amount, parse_address_flexible, parse_bus_amount,
     AddressError, AmountError,
 };
-use bech32::{Bech32, Bech32m, Hrp};
 
 #[test]
 fn bech32m_roundtrip_and_error_cases() {

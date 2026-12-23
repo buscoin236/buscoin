@@ -40,8 +40,7 @@ pub fn mine_parallel(
             let mut local_hashes: u64 = 0;
 
             loop {
-                if local_hashes & (CANCEL_CHECK_INTERVAL - 1) == 0
-                    && cancel.load(Ordering::Relaxed)
+                if local_hashes & (CANCEL_CHECK_INTERVAL - 1) == 0 && cancel.load(Ordering::Relaxed)
                 {
                     if local_hashes > 0 {
                         total_hashes.fetch_add(local_hashes, Ordering::Relaxed);
